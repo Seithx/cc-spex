@@ -932,6 +932,25 @@ assert_eq "worktree clean" "" "$(git -C "$WT" status --porcelain)"
 assert_eq "main edit kept" "$STATUS_BEFORE" "$(main_status)"
 assert_file "untracked config still copied" "$WT/.specify/extensions/.registry"
 
+echo "Test: prepare copies the Codex setup like the Claude setup"
+make_repo
+printf '.agents/\n.codex/\n' >> "$REPO/.gitignore"
+mkdir -p "$REPO/.agents/skills/speckit-plan" "$REPO/.agents/skills/team" "$REPO/.codex"
+echo "plan skill" > "$REPO/.agents/skills/speckit-plan/SKILL.md"
+echo "team skill" > "$REPO/.agents/skills/team/SKILL.md"
+echo 'approval_policy = "on-request"' > "$REPO/.codex/config.toml"
+git -C "$REPO" add .gitignore
+git -C "$REPO" add -f .agents/skills/team/SKILL.md
+git -C "$REPO" commit -qm "track a team skill"
+echo "uncommitted edit" >> "$REPO/.agents/skills/team/SKILL.md"
+run_wt "$REPO" prepare --short-name x
+WT=$(status_field path)
+assert_eq "exit code" "0" "$RC"
+assert_file "Codex skill copied" "$WT/.agents/skills/speckit-plan/SKILL.md"
+assert_file "Codex configuration copied" "$WT/.codex/config.toml"
+assert_eq "tracked skill stays at the worktree's commit" "team skill" "$(cat "$WT/.agents/skills/team/SKILL.md")"
+assert_eq "worktree clean" "" "$(git -C "$WT" status --porcelain)"
+
 echo "Test: finalize handles a non-numeric branch from --branch"
 make_repo
 run_wt "$REPO" prepare --short-name login --branch feature/login
@@ -1239,6 +1258,319 @@ assert_eq "every concurrent commit is on main" "0" "$NOT_ON_MAIN"
 FEATURE_ONLY=$(git -C "$REPO" rev-list main..057-x | wc -l | tr -d ' ')
 assert_eq "no commit reachable from the feature branch only" "0" "$FEATURE_ONLY"
 assert_eq "main checkout never left main" "main" "$(sort -u "$TMPROOT/heads.txt" | tr '\n' ' ' | sed 's/ $//')"
+
+# ===========================================================================
+# Test cases: repair
+# ===========================================================================
+
+echo "Test: repair copies the setup into a manually created worktree"
+make_repo
+mkdir -p "$REPO/.specify"
+printf '{"extensions":["spex-gates","spex-worktrees"],"security":"safe"}' > "$REPO/.specify/spex.json"
+git -C "$REPO" add -f .specify/spex.json
+git -C "$REPO" commit -qm spex-declaration
+printf 'extensions-marker\n' > "$REPO/.specify/extensions.yml"
+mkdir -p "$REPO/.specify/templates" "$REPO/.claude"
+printf 'template-marker\n' > "$REPO/.specify/templates/spec-template.md"
+printf 'settings-marker\n' > "$REPO/.claude/settings.local.json"
+mkdir -p "$REPO/.agents/skills/speckit-plan"
+printf 'skill-marker\n' > "$REPO/.agents/skills/speckit-plan/SKILL.md"
+git -C "$REPO" worktree add -q "$TMPROOT/wt" -b 001-repair-test
+mkdir -p "$TMPROOT/wt/.specify"
+printf '{"feature_directory":"specs/001-repair-test"}' > "$TMPROOT/wt/.specify/feature.json"
+run_wt "$TMPROOT/wt" repair
+assert_eq "exit code" "0" "$RC"
+assert_eq "status line" "WORKTREE_REPAIRED source=$REPO" "$(status_line)"
+assert_eq "extensions.yml copied" "extensions-marker" "$(cat "$TMPROOT/wt/.specify/extensions.yml")"
+assert_eq "template copied" "template-marker" "$(cat "$TMPROOT/wt/.specify/templates/spec-template.md")"
+assert_eq "settings copied" "settings-marker" "$(cat "$TMPROOT/wt/.claude/settings.local.json")"
+assert_file "Codex skill copied" "$TMPROOT/wt/.agents/skills/speckit-plan/SKILL.md"
+assert_eq "feature.json preserved" '{"feature_directory":"specs/001-repair-test"}' "$(cat "$TMPROOT/wt/.specify/feature.json")"
+assert_contains "session hint" "new session" "$OUT"
+WT_GIT_DIR=$(cd "$TMPROOT/wt" && cd "$(git rev-parse --git-dir)" && pwd -P)
+assert_no_file "no prepared marker" "$WT_GIT_DIR/spex-prepared"
+
+echo "Test: repair refuses in the main checkout"
+make_repo
+mkdir -p "$REPO/.specify"
+printf '{"extensions":["spex-gates"],"security":"safe"}' > "$REPO/.specify/spex.json"
+git -C "$REPO" add -f .specify/spex.json
+git -C "$REPO" commit -qm spex-declaration
+run_wt "$REPO" repair
+assert_eq "exit code" "0" "$RC"
+assert_eq "status line" "WORKTREE_SKIPPED reason=not-a-linked-worktree" "$(status_line)"
+assert_no_file "main extensions.yml not created" "$REPO/.specify/extensions.yml"
+
+echo "Test: repair refuses when the worktree is already initialized"
+make_repo
+mkdir -p "$REPO/.specify"
+printf '{"extensions":["spex-gates"],"security":"safe"}' > "$REPO/.specify/spex.json"
+git -C "$REPO" add -f .specify/spex.json
+git -C "$REPO" commit -qm spex-declaration
+printf 'main-marker\n' > "$REPO/.specify/extensions.yml"
+git -C "$REPO" worktree add -q "$TMPROOT/wt" -b 002-repair-init
+mkdir -p "$TMPROOT/wt/.specify"
+printf 'wt-marker\n' > "$TMPROOT/wt/.specify/extensions.yml"
+run_wt "$TMPROOT/wt" repair
+assert_eq "exit code" "0" "$RC"
+assert_eq "status line" "WORKTREE_SKIPPED reason=already-initialized" "$(status_line)"
+assert_eq "worktree extensions.yml untouched" "wt-marker" "$(cat "$TMPROOT/wt/.specify/extensions.yml")"
+
+echo "Test: repair refuses when no extensions are declared"
+make_repo
+mkdir -p "$REPO/.specify"
+printf '{"extensions":[],"security":"safe"}' > "$REPO/.specify/spex.json"
+git -C "$REPO" add -f .specify/spex.json
+git -C "$REPO" commit -qm spex-declaration
+printf 'main-marker\n' > "$REPO/.specify/extensions.yml"
+git -C "$REPO" worktree add -q "$TMPROOT/wt" -b 003-repair-empty
+run_wt "$TMPROOT/wt" repair
+assert_eq "exit code" "0" "$RC"
+assert_eq "status line for empty declaration" "WORKTREE_SKIPPED reason=no-extensions-declared" "$(status_line)"
+assert_no_file "nothing copied" "$TMPROOT/wt/.specify/extensions.yml"
+
+make_repo
+git -C "$REPO" worktree add -q "$TMPROOT/wt" -b 004-repair-absent
+run_wt "$TMPROOT/wt" repair
+assert_eq "exit code" "0" "$RC"
+assert_eq "status line for missing declaration" "WORKTREE_SKIPPED reason=no-extensions-declared" "$(status_line)"
+assert_no_file "nothing copied" "$TMPROOT/wt/.specify/extensions.yml"
+
+echo "Test: repair fails on an invalid declaration"
+make_repo
+mkdir -p "$REPO/.specify"
+printf '{"extensions":["spex-gates"],"security":"safe"}' > "$REPO/.specify/spex.json"
+git -C "$REPO" add -f .specify/spex.json
+git -C "$REPO" commit -qm spex-declaration
+printf 'main-marker\n' > "$REPO/.specify/extensions.yml"
+git -C "$REPO" worktree add -q "$TMPROOT/wt" -b 005-repair-invalid
+printf 'not json' > "$TMPROOT/wt/.specify/spex.json"
+run_wt "$TMPROOT/wt" repair
+assert_eq "exit code" "1" "$RC"
+assert_contains "error names the declaration" "ERROR: cannot read the extension declaration from .specify/spex.json" "$OUT"
+assert_no_file "nothing copied" "$TMPROOT/wt/.specify/extensions.yml"
+
+echo "Test: repair fails when the main checkout has no setup"
+make_repo
+mkdir -p "$REPO/.specify"
+printf '{"extensions":["spex-gates"],"security":"safe"}' > "$REPO/.specify/spex.json"
+git -C "$REPO" add -f .specify/spex.json
+git -C "$REPO" commit -qm spex-declaration
+git -C "$REPO" worktree add -q "$TMPROOT/wt" -b 006-repair-nomain
+run_wt "$TMPROOT/wt" repair
+assert_eq "exit code" "1" "$RC"
+assert_contains "error names the remedy" "ERROR: the main checkout at $REPO has no spex setup either; run /spex:init there first" "$OUT"
+assert_no_file "nothing copied" "$TMPROOT/wt/.specify/extensions.yml"
+
+# ===========================================================================
+# Exact branch names (spec 063 FR-017, FR-018)
+# ===========================================================================
+
+# track_old_pointer: the project tracks feature.json, with the pointer of an
+# earlier feature. The change to specs/my-topic is not committed.
+track_old_pointer() {
+  echo '{"feature_directory": "specs/001-first"}' > "$REPO/.specify/feature.json"
+  git -C "$REPO" add -f .specify/feature.json
+  git -C "$REPO" commit -qm "track feature.json" -- .specify/feature.json
+  echo '{"feature_directory": "specs/my-topic"}' > "$REPO/.specify/feature.json"
+}
+pointer() { jq -r .feature_directory "$1/.specify/feature.json"; }
+
+# misplaced_exact <branch>: prepare a worktree for exactly <branch>, then check
+# the branch out in the main checkout, as after a working-directory reset.
+# Sets WT to the prepared worktree, which holds the run's ship state.
+misplaced_exact() {
+  make_repo
+  ship_state "$REPO" specify
+  run_wt "$REPO" prepare --short-name topic --branch "$1"
+  WT=$(status_field path)
+  assert_file "precondition: the state moved into the prepared worktree" "$WT/.specify/.spex-state"
+  git -C "$REPO" checkout -q -b "$1"
+  mkdir -p "$REPO/specs/$1"; echo "# topic" > "$REPO/specs/$1/spec.md"
+  echo "{\"feature_directory\": \"specs/$1\"}" > "$REPO/.specify/feature.json"
+}
+
+assert_moved() { # <branch> <status word>
+  assert_eq "exit code" "0" "$RC"
+  assert_eq "status line" "$2 path=$WT branch=$1" "$(status_line)"
+  assert_eq "last line changes into the worktree" "cd $WT" "$(last_line)"
+  assert_eq "main back on main" "main" "$(main_head)"
+  assert_eq "worktree on the branch" "$1" "$(wt_head "$WT")"
+  assert_file "spec in the worktree" "$WT/specs/$1/spec.md"
+  assert_eq "the state came along" "ship $1" "$(jq -r '.mode + " " + .feature_branch' "$WT/.specify/.spex-state")"
+  assert_no_file "no state left in main" "$REPO/.specify/.spex-state"
+  assert_eq "two worktrees: main and the new one" "2" "$(wt_count)"
+}
+
+echo "Test: finalize in main moves an exact branch name into its worktree"
+misplaced_exact my-topic
+run_wt "$REPO" finalize
+assert_moved my-topic WORKTREE_ADOPTED
+
+echo "Test: adopt in main moves an exact branch name into its worktree"
+misplaced_exact my-topic
+run_wt "$REPO" adopt
+assert_moved my-topic WORKTREE_CREATED
+
+echo "Test: adopt in main does the same for an exact name that follows the pattern"
+misplaced_exact 058-topic
+run_wt "$REPO" adopt
+assert_moved 058-topic WORKTREE_CREATED
+
+for action in finalize adopt; do
+  WORD=WORKTREE_ADOPTED
+  [ "$action" = finalize ] || WORD=WORKTREE_CREATED
+
+  echo "Test: $action can be repeated after a commit hook refused the spec"
+  misplaced_exact my-topic
+  # The flow-state hooks wrote a second state in the main checkout
+  echo '{"mode": "flow", "feature_branch": "my-topic"}' > "$REPO/.specify/.spex-state"
+  mkdir -p "$REPO/.git/hooks"
+  printf '#!/bin/sh\nexit 1\n' > "$REPO/.git/hooks/pre-commit"
+  chmod +x "$REPO/.git/hooks/pre-commit"
+  run_wt "$REPO" "$action"
+  assert_eq "exit code" "1" "$RC"
+  assert_contains "says what failed" "ERROR: committing specs/my-topic to my-topic failed" "$OUT"
+  assert_eq "main stays on the branch" "my-topic" "$(main_head)"
+  assert_eq "the state of the main checkout is unchanged" "flow" "$(jq -r .mode "$REPO/.specify/.spex-state")"
+  assert_file "the prepared worktree keeps the state" "$WT/.specify/.spex-state"
+  rm "$REPO/.git/hooks/pre-commit"
+  run_wt "$REPO" "$action"
+  assert_moved my-topic "$WORD"
+  assert_eq "the second state is kept as a backup" "flow" "$(jq -r .mode "$REPO/.specify/.spex-state.bak-my-topic")"
+
+  echo "Test: $action can be repeated after a conflict with the default branch"
+  misplaced_exact my-topic
+  echo "from the branch" > "$REPO/README.md"
+  git -C "$REPO" commit -qm "change README" -- README.md
+  track_old_pointer
+  echo "not committed" > "$REPO/README.md"
+  run_wt "$REPO" "$action"
+  assert_eq "exit code" "1" "$RC"
+  assert_contains "says how to go on" "Resolve the conflict and retry" "$OUT"
+  assert_file "the prepared worktree is still there" "$WT/.specify/.spex-state"
+  assert_eq "main still points to the feature" "specs/my-topic" "$(pointer "$REPO")"
+  git -C "$REPO" checkout -q -- README.md
+  run_wt "$REPO" "$action"
+  assert_moved my-topic "$WORD"
+  assert_eq "the worktree points to the feature" "specs/my-topic" "$(pointer "$WT")"
+
+  echo "Test: $action can be repeated when the prepared worktree could not be removed"
+  misplaced_exact my-topic
+  track_old_pointer
+  echo '{"mode": "flow", "feature_branch": "my-topic"}' > "$REPO/.specify/.spex-state"
+  git -C "$REPO" worktree lock "$WT"
+  run_wt "$REPO" "$action"
+  assert_eq "exit code" "1" "$RC"
+  assert_contains "says what failed" "ERROR: could not remove the unused prepared worktree $WT" "$OUT"
+  assert_eq "main is back on the branch" "my-topic" "$(main_head)"
+  assert_eq "the state of the main checkout is unchanged" "flow" "$(jq -r .mode "$REPO/.specify/.spex-state")"
+  assert_eq "the state of the prepared worktree too" "ship" "$(jq -r .mode "$WT/.specify/.spex-state")"
+  assert_no_file "no backup left" "$REPO/.specify/.spex-state.bak-my-topic"
+  assert_eq "main still points to the feature" "specs/my-topic" "$(pointer "$REPO")"
+  git -C "$REPO" worktree unlock "$WT"
+  run_wt "$REPO" "$action"
+  assert_moved my-topic "$WORD"
+  assert_eq "the worktree points to the feature" "specs/my-topic" "$(pointer "$WT")"
+
+  echo "Test: $action says how to go on when the new worktree cannot be created"
+  misplaced_exact my-topic
+  track_old_pointer
+  mkdir -p "$REPO/.git/hooks"
+  printf '#!/bin/sh\ncase "$(git rev-parse --git-dir)" in */worktrees/*) exit 1 ;; esac\n' > "$REPO/.git/hooks/post-checkout"
+  chmod +x "$REPO/.git/hooks/post-checkout"
+  run_wt "$REPO" "$action"
+  assert_eq "exit code" "1" "$RC"
+  assert_contains "names the command" "git worktree add '$WT' 'my-topic'" "$OUT"
+  assert_eq "the state is in the main checkout" "ship" "$(jq -r .mode "$REPO/.specify/.spex-state")"
+  assert_eq "the spec is on the branch" "# topic" "$(git -C "$REPO" show my-topic:specs/my-topic/spec.md)"
+  rm "$REPO/.git/hooks/post-checkout"
+  (cd "$REPO" && bash -c "$(printf '%s\n' "$OUT" | sed -n 's/^  //p')") >/dev/null 2>&1
+  assert_eq "the printed commands create the worktree" "my-topic" "$(wt_head "$WT")"
+  assert_eq "with the pointer" "specs/my-topic" "$(pointer "$WT")"
+  assert_eq "and with the state" "ship" "$(jq -r .mode "$WT/.specify/.spex-state")"
+
+  echo "Test: $action changes nothing when the prepared worktree has changes"
+  misplaced_exact my-topic
+  echo "work" > "$WT/work.txt"
+  STATUS_BEFORE=$(main_status)
+  run_wt "$REPO" "$action"
+  assert_eq "exit code" "0" "$RC"
+  assert_eq "status line" "WORKTREE_SKIPPED reason=prepared-worktree-exists" "$(status_line)"
+  assert_contains "says who ran" "$action ran in the main checkout on 'my-topic'" "$OUT"
+  assert_contains "says where the work is" "$WT" "$OUT"
+  assert_file "the work is still there" "$WT/work.txt"
+  assert_file "the state is still there" "$WT/.specify/.spex-state"
+  assert_eq "main stays on the branch" "my-topic" "$(main_head)"
+  assert_eq "main status unchanged" "$STATUS_BEFORE" "$(main_status)"
+
+  echo "Test: $action changes nothing on an unrelated branch"
+  make_repo
+  run_wt "$REPO" prepare --short-name topic --branch my-topic
+  WT=$(status_field path)
+  git -C "$REPO" checkout -q -b fix-typo
+  echo "changed" >> "$REPO/README.md"
+  STATUS_BEFORE=$(main_status)
+  run_wt "$REPO" "$action"
+  assert_eq "exit code" "0" "$RC"
+  assert_eq "status line" "WORKTREE_SKIPPED reason=not-on-a-feature-branch" "$(status_line)"
+  assert_eq "main stays on the branch" "fix-typo" "$(main_head)"
+  assert_eq "main status unchanged" "$STATUS_BEFORE" "$(main_status)"
+  assert_file "the prepared worktree is still there" "$WT"
+done
+
+echo "Test: two worktrees prepared for the same exact name: the first marker decides"
+make_repo
+run_wt "$REPO" prepare --short-name topic --branch my-topic
+WT=$(status_field path)
+git -C "$REPO" worktree move "$WT" "$(dirname "$WT")/zz-topic"
+run_wt "$REPO" prepare --short-name topic --branch my-topic
+WT=$(status_field path)
+SECOND="$(dirname "$WT")/zz-topic"
+assert_eq "precondition: git lists $WT first" "$WT" \
+  "$(git -C "$REPO" worktree list --porcelain | sed -n 's/^worktree //p' | sed -n 2p)"
+git -C "$REPO" checkout -q -b my-topic
+mkdir -p "$REPO/specs/my-topic"; echo "# topic" > "$REPO/specs/my-topic/spec.md"
+run_wt "$REPO" finalize
+assert_eq "status line" "WORKTREE_ADOPTED path=$WT branch=my-topic" "$(status_line)"
+assert_file "the second one is still there" "$SECOND/.git"
+
+echo "Test: prepare does not copy the nested implementation marker (spec 063 FR-019)"
+make_repo
+date +%s > "$REPO/.specify/.spex-nested-state"
+run_wt "$REPO" prepare --short-name x --description "Add x"
+assert_file "precondition: the configuration was copied" "$(status_field path)/.specify/memory/constitution.md"
+assert_no_file "no marker in the new worktree" "$(status_field path)/.specify/.spex-nested-state"
+
+echo "Test: a provisional worktree does not change adopt"
+make_repo
+run_wt "$REPO" prepare --short-name x --description "Add x"
+PENDING=$(status_field path)
+git -C "$REPO" checkout -q -b 057-x
+mkdir -p "$REPO/specs/057-x"; echo "# x" > "$REPO/specs/057-x/spec.md"
+run_wt "$REPO" adopt
+assert_eq "status line" "WORKTREE_CREATED path=$REPO/.claude/worktrees/057-x branch=057-x" "$(status_line)"
+assert_file "the provisional worktree is still there" "$PENDING"
+assert_eq "three worktrees" "3" "$(wt_count)"
+
+echo "Test: adopt inside of the worktree prepared for the branch"
+make_repo
+run_wt "$REPO" prepare --short-name topic --branch my-topic
+WT=$(status_field path)
+git -C "$WT" checkout -q -b my-topic
+echo "work" > "$WT/work.txt"
+run_wt "$WT" adopt
+assert_eq "exit code" "0" "$RC"
+assert_eq "status line" "WORKTREE_READY path=$WT" "$(status_line)"
+assert_eq "last line" "cd $WT" "$(last_line)"
+assert_file "nothing removed" "$WT/work.txt"
+run_wt "$WT" finalize
+assert_eq "finalize still works there" "WORKTREE_FINALIZED path=$WT branch=my-topic" "$(status_line)"
+run_wt "$WT" adopt
+assert_eq "also after finalize" "WORKTREE_READY path=$WT" "$(status_line)"
+git -C "$REPO" worktree add -q "$TMPROOT/own" -b own-branch
+run_wt "$TMPROOT/own" adopt
+assert_eq "a worktree of the user is skipped, as before" "WORKTREE_SKIPPED reason=not-on-a-feature-branch" "$(status_line)"
 
 # ===========================================================================
 

@@ -9,13 +9,15 @@ extension:
   license: MIT
 
 requires:
-  speckit_version: ">=0.5.2"
+  speckit_version: ">=1.0.0"
   extensions:
     - name: git
       required: true
   tools:
     - name: git
       required: true
+    - name: yq
+      required: false
 
 provides:
   commands:

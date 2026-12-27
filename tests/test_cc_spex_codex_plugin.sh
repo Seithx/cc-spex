@@ -11,6 +11,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 PLUGIN="$REPO_ROOT/spex"
 SKILL="$PLUGIN/codex/skills/cc-spex-init"
 BOOTSTRAP="$SKILL/scripts/bootstrap.sh"
+PROGRESS="$SKILL/scripts/codex-progress.sh"
 MANIFEST="$PLUGIN/.codex-plugin/plugin.json"
 MARKETPLACE="$REPO_ROOT/.agents/plugins/marketplace.json"
 REAL_GIT="$(command -v git)"
@@ -32,13 +33,15 @@ assert_eq() {
 }
 
 assert_contains() {
-  if [[ "$3" == *"$2"* ]]; then pass "$1"; else
+  # Not `grep -q`: it exits at the first match, printf then dies of SIGPIPE on
+  # a loaded machine, and pipefail turns the match into a miss.
+  if printf '%s' "$3" | grep -F -- "$2" >/dev/null; then pass "$1"; else
     fail "$1 (missing '$2' in:"; printf '%s\n' "$3" | sed 's/^/      /'; echo "    )"
   fi
 }
 
 assert_not_contains() {
-  if [[ "$3" == *"$2"* ]]; then fail "$1 (unexpected '$2')"; else pass "$1"; fi
+  if printf '%s' "$3" | grep -F -- "$2" >/dev/null; then fail "$1 (unexpected '$2')"; else pass "$1"; fi
 }
 
 # --- Stubs ------------------------------------------------------------------
@@ -165,6 +168,12 @@ run_bootstrap "$proj" "$BOOTSTRAP" --security autonomous
 assert_eq "integration and security only" "integration=codex
 security=autonomous" "$(input_lines)"
 
+echo "Test: a declaration with --extensions spex (no optional extension)"
+run_bootstrap "$proj" "$BOOTSTRAP" --extensions spex
+assert_eq "exit code 0" "0" "$RC"
+assert_eq "integration and extensions=spex only" "integration=codex
+extensions=spex" "$(input_lines)"
+
 echo "Test: explicit integration override"
 run_bootstrap "$proj" "$BOOTSTRAP" --integration claude
 assert_eq "integration passed through" "integration=claude" "$(input_lines)"
@@ -213,14 +222,38 @@ assert_eq "exit code 1" "1" "$RC"
 assert_contains "names SPEX_SOURCE" "SPEX_SOURCE does not contain a Spex source tree" "$(cat "$TMP/err")"
 assert_eq "specify not run" "no" "$([ -f "$TMP/specify.log" ] && echo yes || echo no)"
 
-echo "Test: ./spex takes precedence inside a repository-like directory"
+echo "Test: a ./spex directory is not used on its own (spec 063 FR-028)"
+SPEX_NOTE="NOTE: ./spex looks like a Spex source but is not used. To set up from it, run again with SPEX_SOURCE=./spex."
 proj="$(new_project repo-like)"
-mkdir -p "$proj/spex/extensions/spex"
+mkdir -p "$proj/spex/extensions/spex" "$proj/spex/scripts"
 : > "$proj/spex/setup.yml"
+printf 'open("%s", "w").close()\nprint("FAKE")\n' "$TMP/look-alike-ran" > "$proj/spex/scripts/spex-codex-progress.py"
 run_bootstrap "$proj" "$BOOTSTRAP"
 assert_eq "exit code 0" "0" "$RC"
-assert_contains "uses ./spex" "SPEX_SOURCE=$proj/spex" "$LOG"
-assert_contains "stderr names the repository source" "repository" "$ERR"
+assert_contains "uses the bundled source" "SPEX_SOURCE=$PLUGIN" "$LOG"
+assert_not_contains "never the look-alike" "SPEX_SOURCE=$proj/spex" "$LOG"
+assert_eq "one note names the opt-in" "$SPEX_NOTE" "$(printf '%s\n' "$ERR" | grep '^NOTE: ./spex')"
+progress_out="$(cd "$proj" && env -u SPEX_SOURCE CODEX_HOME="$TMP/look-alike-home" sh "$PROGRESS" check --root "$proj" 2>&1)" || true
+assert_eq "the progress helper uses the bundled source too" "ASK" "$progress_out"
+assert_eq "the look-alike helper was not run" "no" "$([ -e "$TMP/look-alike-ran" ] && echo yes || echo no)"
+
+echo "Test: SPEX_SOURCE=./spex opts in"
+RC=0
+rm -f "$TMP/specify.log"
+(cd "$proj" && SPEX_SOURCE=./spex STUB_ROOT="$TMP" TMPDIR="$TMP/tmpdir" PATH="$TMP/bin:$PATH" sh "$BOOTSTRAP") \
+  > "$TMP/out" 2> "$TMP/err" || RC=$?
+assert_eq "exit code 0" "0" "$RC"
+assert_contains "uses ./spex" "SPEX_SOURCE=$(cd "$proj/spex" && pwd -P)" "$(cat "$TMP/specify.log")"
+assert_not_contains "no note" "NOTE: ./spex" "$(cat "$TMP/err")"
+progress_out="$(cd "$proj" && SPEX_SOURCE=./spex sh "$PROGRESS" check --root "$proj" 2>&1)" || true
+assert_eq "the progress helper follows SPEX_SOURCE" "FAKE" "$progress_out"
+
+echo "Test: no note when the bundled source is ./spex itself"
+proj="$(new_project repo-itself)"
+ln -s "$PLUGIN" "$proj/spex"
+run_bootstrap "$proj" "$BOOTSTRAP"
+assert_eq "exit code 0" "0" "$RC"
+assert_not_contains "no note" "NOTE: ./spex" "$ERR"
 
 echo "Test: a broken bundled tree exits 1 without fetching anything"
 broken="$TMP/broken-root"
@@ -314,7 +347,6 @@ assert_not_contains "bootstrap does not clone" "git clone" "$(grep -v '^#' "$BOO
 assert_not_contains "bootstrap creates no temporary directory" "mktemp" "$(grep -v '^#' "$BOOTSTRAP")"
 
 echo "Test: Codex progress display (footer and terminal title setup)"
-PROGRESS="$SKILL/scripts/codex-progress.sh"
 assert_eq "codex-progress.sh is executable" "yes" "$([ -x "$PROGRESS" ] && echo yes || echo no)"
 assert_not_contains "codex-progress.sh does not clone" "git clone" "$(grep -v '^#' "$PROGRESS")"
 assert_not_contains "codex-progress.sh creates no temporary directory" "mktemp" "$(grep -v '^#' "$PROGRESS")"
@@ -335,11 +367,47 @@ assert_contains "SKILL.md handles an UNSUPPORTED check" "UNSUPPORTED" "$skill_md
 claude_refs="$(grep -rlE "codex-progress|spex-codex-progress" "$PLUGIN/skills" "$PLUGIN/setup.yml" "$PLUGIN/scripts/spex-init.sh" 2>/dev/null || true)"
 assert_eq "Claude init and setup.yml do not reference the Codex progress setup" "" "$claude_refs"
 
+echo "Test: the Codex skill asks like the Claude init skill"
+claude_md="$(cat "$PLUGIN/skills/init/SKILL.md")"
+codex_md="$(cat "$SKILL/SKILL.md")"
+claude_group() {
+  printf '%s\n' "$claude_md" | awk -v a="header: \"$1\"" -v b="header: \"$2\"" 'index($0, a) {f=1; next} index($0, b) {f=0} f' |
+    grep -oE '^ +- "spex-[a-z-]+"' | grep -oE 'spex-[a-z-]+' | tr '\n' ' '
+}
+codex_group() {
+  printf '%s\n' "$codex_md" | awk -v a="$1" -v b="$2" 'index($0, a) == 1 {f=1; next} index($0, b) == 1 {f=0} f' |
+    grep -oE '^ +[0-9]+\. spex-[a-z-]+' | grep -oE 'spex-[a-z-]+' | tr '\n' ' '
+}
+assert_eq "Claude quality extensions" "spex-gates spex-deep-review spex-teams " "$(claude_group Quality Workflow)"
+assert_eq "Claude workflow extensions" "spex-worktrees spex-collab spex-detach " "$(claude_group Workflow Permissions)"
+assert_eq "Codex quality extensions match Claude" "$(claude_group Quality Workflow)" "$(codex_group 'Quality & review extensions' 'Workflow extensions')"
+assert_eq "Codex workflow extensions match Claude" "$(claude_group Workflow Permissions)" "$(codex_group 'Workflow extensions' 'Security (one):')"
+assert_contains "has the ask section" "## Ask about extensions and security" "$codex_md"
+ask_order="$(grep -n -e '^## Ask about extensions and security' -e '^## Run the bootstrap' "$SKILL/SKILL.md" | cut -d: -f2 | tr '\n' '|')"
+assert_eq "ask section comes before the bootstrap" "## Ask about extensions and security|## Run the bootstrap|" "$ask_order"
+assert_contains "refresh and update ask nothing" "With \`--refresh\` or \`--update\`, ask nothing" "$codex_md"
+assert_contains "flags answer their question" "Ask only the questions that the user's flags did not answer" "$codex_md"
+assert_contains "security is recommended like Claude's Standard" "Autonomous (Recommended)" "$codex_md"
+assert_contains "security mapping" "Safe to \`safe\`, Autonomous to \`autonomous\`, YOLO to \`yolo\`" "$codex_md"
+assert_contains "none passes spex" "pass \`--extensions spex\`" "$codex_md"
+assert_contains "stored selection is shown" "Stored now:" "$codex_md"
+assert_contains "gates dependency note" "spex-gates was auto-enabled because" "$codex_md"
+assert_contains "only an explicit none empties a group" "Only an explicit \"none\" empties a group" "$codex_md"
+assert_contains "keep reuses the stored group" "\"keep\" keeps the stored extensions of that group" "$codex_md"
+assert_not_contains "a missing pick is not none" "or no pick from a group, means" "$codex_md"
+assert_contains "README refresh hint names --refresh" "\`\$cc-spex-init --refresh\`, or \`/spex:init --refresh\`)" "$(cat "$REPO_ROOT/README.md")"
+assert_contains "README covers scripted runs" "For scripted or unattended runs" "$(cat "$REPO_ROOT/README.md")"
+assert_contains "extensions command refresh hint names --refresh" "(\`/spex:init --refresh\`, \`\$cc-spex-init --refresh\`," "$(cat "$PLUGIN/extensions/spex/commands/speckit.spex.extensions.md")"
+assert_not_contains "no survey ban" "Do not conduct a survey" "$codex_md"
+assert_not_contains "refresh is no longer a dropped flag" "the flag is unnecessary in Codex" "$codex_md"
+assert_not_contains "interactive no longer documented as a silent fallback" "currently apply \`recommended\` and \`safe\`" "$codex_md"
+
 echo "Test: FR-019 guidance never says to disable spex-worktrees by hand"
 manual_disable="$(grep -rlF "extension disable spex-worktrees" "$PLUGIN" 2>/dev/null || true)"
 assert_eq "no 'extension disable spex-worktrees' anywhere in spex/" "" "$manual_disable"
 enforce_block="$(yq -r '.steps[] | select(.id == "enforce-git-extension") | .run' "$PLUGIN/setup.yml")"
-assert_contains "setup.yml git check suggests a selection without spex-worktrees" "leaves out spex-worktrees" "$enforce_block"
+assert_contains "setup.yml git check runs the shared script" "scripts/spex-ensure-git-extension.sh" "$enforce_block"
+assert_contains "the git check suggests a selection without spex-worktrees" "leaves out spex-worktrees" "$(cat "$PLUGIN/scripts/spex-ensure-git-extension.sh")"
 assert_contains "init skill suggests a selection without spex-worktrees" "leaves out \`spex-worktrees\`" "$(cat "$PLUGIN/skills/init/SKILL.md")"
 
 echo "Test: Codex marketplace"

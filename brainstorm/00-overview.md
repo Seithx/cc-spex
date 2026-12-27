@@ -1,6 +1,6 @@
 # Brainstorm Overview
 
-Last updated: 2026-11-11
+Last updated: 2026-12-14
 
 ## Sessions
 
@@ -20,7 +20,7 @@ Last updated: 2026-11-11
 | 43 | 2026-07-31 | guided-demo (smoke test v4) | ready for spec | - | - |
 | 44 | 2026-08-02 | extract-cc-review | active | - | [#50](https://github.com/rhuss/cc-spex/issues/50) |
 | 45 | 2026-08-02 | data-pipeline-hygiene | active | - | [#49](https://github.com/rhuss/cc-spex/issues/49) |
-| 46 | 2026-10-04 | mechanical-compliance-gate | idea | - | - |
+| 46 | 2026-10-04 | mechanical-compliance-gate | active | 065 | - |
 | 47 | 2026-10-09 | guided-walkthrough-pair-testing (supersedes #43) | ready for spec | - | - |
 | 48 | 2026-10-11 | walkthrough-runbook | ready for spec | 054 | - |
 | 49 | 2026-10-13 | merge-stamp-finish | active | - | - |
@@ -31,6 +31,10 @@ Last updated: 2026-11-11
 | 54 | 2026-11-02 | detach-mode-at-init | active (revisited 2026-11-04) | 060 (bug fix part) | - |
 | 55 | 2026-11-03 | permission-rule-modernize | active | - | - |
 | 56 | 2026-11-11 | implement-model-override | active | - | - |
+| 57 | 2026-12-12 | small-change-fast-path | active | - | - |
+| 58 | 2026-12-14 | codex-init-asks-like-claude | active | - | - |
+| 59 | 2026-12-14 | concise-review-writing | active | - | - |
+| 60 | 2026-12-17 | worktree-setup-repair | active | - | [#74](https://github.com/rhuss/cc-spex/issues/74) |
 
 ## Open Threads
 
@@ -84,10 +88,6 @@ Last updated: 2026-11-11
 - What format should the spec use to declare constants? (from #45)
 - Should the extension command live in spex-gates or a new spex-data extension? (from #45)
 - Migration path when upstream presets land (deprecation notice, automatic fallback) (from #45)
-- Matrix format for the compliance gate: markdown `Status:` lines or fenced JSON/YAML? (from #46)
-- How to stop the agent from touching the verification marker directly? (from #46)
-- Compliance gate fail-open or strict by default? (from #46)
-- Fallback for specs without numbered FR IDs (from #46)
 - Workspace location: `specs/<feature>/.walkthrough/<timestamp>/` vs a top-level ignored dir (from #47)
 - Per-step verdicts vs per-scenario only (from #47)
 - How to decide a step is "can't run" vs "should delegate for judgment" deterministically (from #47)
@@ -125,6 +125,15 @@ Last updated: 2026-11-11
 - Should standalone `/speckit-implement` also use the implementer model, or only ship? (from #56)
 - Implementer config schema: per-harness models, or shared default plus overrides? (from #56)
 - Should the generated implementer agent carry extra guardrails for weaker models? (from #56)
+- Small-change command name: `small` or `quick`, fitting the neutral vocabulary (from #57)
+- Which extension owns the small-change command (from #57)
+- Small-change reviewer: review-code without deep review, or a new single-agent prompt? (from #57)
+- Small-change run when the project has no detectable test command (from #57)
+- Do verify, review-code, finish, walkthrough, detach work on a spec.md-only folder; what do analyze/converge/evolve do? (from #57)
+- Small-change batch landing: one branch with N commits, or N branches? (from #57)
+- Borrow the sizing gate's XS to XL scale for the size check? (from #57)
+- Which PR, comment, and commit authoring points are owned by Spex, and which pass through text from other tools or the repository? (from #59)
+- Add finalize-time repair later as belt-and-braces for cases where hooks do fire? (from #60)
 
 ## Parked Ideas
 

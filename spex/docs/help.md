@@ -62,7 +62,8 @@ SPEC-KIT COMMANDS (core workflow)
                        NOTE: After an evolve, findings about SUPERSEDED/
                        RETIRED items or their completed tasks are expected
                        and not actionable.
-  /speckit-taskstoissues  Convert tasks into GitHub issues
+  /speckit-github-taskstoissues  Convert tasks into GitHub issues
+                       (spec-kit github extension: specify extension add github)
   /speckit-constitution   Create or update project constitution
 
 
@@ -104,7 +105,14 @@ spex EXTENSIONS (quality gates for spec-kit commands)
                         review (6 agents, fix loop, no external tools).
                         Auto-fixes Critical/Important findings (up to 3
                         rounds), writes review-findings.md.
-                        Fix loop runs project test suite after each round.
+                        Fix loop runs project test suite after each round
+                        (auto-detected or configured via test_command).
+                        Correctness agent detects swallowed errors.
+                        Test-quality agent cross-refs spec acceptance
+                        scenarios against test verification methods.
+                        Notable findings captured to brainstorm/idea-inbox.md.
+                        Agent leaderboard with MVP after every run.
+                        Layer comparison (checkpoint vs final) in ship mode.
                         Project hints via .specify/review-hints.md.
                         Combines with spex-teams for parallel execution.
                         Optionally includes CodeRabbit, Copilot, + Codex CLIs.
@@ -122,7 +130,11 @@ spex EXTENSIONS (quality gates for spec-kit commands)
                         run /spex:init --refresh to register the new hook.
     /speckit-spex-worktrees-manage → list, finish, or cleanup worktrees
                         (prepare/finalize run as specify hooks, adopt moves
-                        an old-flow feature branch into a worktree)
+                        an old-flow feature branch into a worktree, also a
+                        branch with an exact name that a worktree was
+                        prepared for, repair
+                        copies the spex setup into a manually created one
+                        when the context hook warns it is missing)
                         Default location: .claude/worktrees/ (inside project)
                         Override: worktrees.base_path in worktree-config.yml
 
@@ -190,7 +202,15 @@ spex COMMANDS (helpers and configuration)
                                 Every run copies edited core templates in
                                 .specify/templates/ to .specify/templates/overrides/
                                 before specify init --force resets them ("Preserved:")
-                                --clear: reset status line state
+                                Settings in .specify/extensions/*/*-config.yml are
+                                kept too (for example copilot: false), also those
+                                of git when setup has to install it again
+                                Codex and Claude Code can share a project: every
+                                harness already installed is kept and refreshed, and
+                                the harness in .specify/spex.json stays the default
+                                ("Harnesses: codex (default), claude")
+                                --clear: reset status line state (and the marker of
+                                         an interrupted evolve)
                                 6.x: delegates to setup.yml workflow when specify >= 0.7.4
                                      Any harness: specify workflow run spex/setup.yml
                                      Inputs: -i "integration=auto" -i "extensions=all"
@@ -200,18 +220,30 @@ spex COMMANDS (helpers and configuration)
                                 enable it). Setup names every extension it changed
                                 (after a direct workflow run:
                                 sh spex/scripts/spex-setup-report.sh).
+                                Without the git extension, a selection with
+                                spex-worktrees is refused before anything changes.
+                                Lost hooks of the git extension are restored
+                                ("NOTE: restored the hooks ..."), and so are the
+                                lost folders of extensions, with default settings.
   $cc-spex-init               Codex: install or refresh spex from the Spex source bundled
-                                with the cc-spex Codex plugin (no clone, no download)
+                                with the cc-spex Codex plugin (no clone, no download).
+                                A ./spex directory in the project is used only with
+                                SPEX_SOURCE=./spex
                                 --extensions recommended|all|interactive|NAME,NAME
                                 --security safe|autonomous|yolo|interactive
                                 --integration codex|claude|opencode|auto (default codex)
-                                Defaults (recommended, safe) apply only without
-                                .specify/spex.json; otherwise the stored choice is reused
+                                --refresh|--update
+                                Asks about extensions and security (like /spex:init);
+                                --refresh or --update reuses .specify/spex.json
                                 After setup, asks once per project whether to add
                                 "task progress" to the Codex footer and terminal title
                                 (edits ~/.codex/config.toml or $CODEX_HOME/config.toml;
-                                a "no" is stored as codex_progress in .specify/spex.json)
-  /speckit-spex-worktrees-manage  List active worktrees, finish, or cleanup merged ones
+                                a "no" is stored as codex_progress in .specify/spex.json
+                                and applies to everyone who uses the project; remove
+                                that key and run $cc-spex-init again to be asked again)
+  /speckit-spex-worktrees-manage  List active worktrees, finish, cleanup, or repair
+                                (repair copies the spex setup into a manually
+                                created worktree the context hook warned about)
   /speckit-spex-brainstorm    Rough idea into formal spec (interactive dialogue)
                                 Checks brainstorm/idea-inbox.md for review seeds
                                 Flags: --sync (archive completed brainstorms to attic)
@@ -250,6 +282,8 @@ spex COMMANDS (helpers and configuration)
   /speckit-spex-gates-review-code  Check code compliance against spec
                                 (includes spec-declared constants drift check)
   /speckit-spex-gates-verify  Verification only (finish runs it first)
+                                Writes COMPLIANCE.md; a script compares it
+                                with the spec and decides
   /speckit-spex-evolve        Reconcile spec/code drift. Once tasks are
                               complete, flow-back: mark old requirements
                               SUPERSEDED by <ID> / RETIRED, add dated revision
@@ -260,7 +294,9 @@ spex COMMANDS (helpers and configuration)
                               walkthrough stale (WT ⟳). Persistence model
                               (constitution): flow-back (default),
                               flow-forward, or living-spec.
-  /speckit-spex-clear         Clear stuck state, dismiss status line
+  /speckit-spex-clear         Clear stuck state, dismiss status line, remove the marker
+                                of an interrupted evolve (it would skip reviews for
+                                up to 2 hours)
   /speckit-spex-help          This quick reference
 
 CLOSING OUT A FEATURE (after review passes)
@@ -282,14 +318,34 @@ CLOSING OUT A FEATURE (after review passes)
 
   /speckit-spex-finish first runs /speckit-spex-gates-verify and stops
   before squash or merge if any gate fails (it skips the run when a pass is
-  already recorded for the current code). It then checks the walkthrough
+  already recorded for the current code, and then prints when, at which
+  commit and for which feature that pass was recorded). It then checks the walkthrough
   gate (runs it if needed, skips if already completed at current commit;
   a drafted runbook can also be skipped and marked done, recording every
-  step as skipped),
+  step as skipped, which does not count as passed),
   squashes all commits into one with a conventional commit message, and
   merges to main with worktree cleanup, or keeps the branch.
   Use --no-verify to skip verification and --no-walkthrough to skip the
   walkthrough gate.
+
+  Compliance gate: verify writes one row per requirement (IMPLEMENTED or
+  MISSING) to specs/<feature>/COMPLIANCE.md. A script compares the rows with
+  spec.md, counts them and is the only one that records a verification.
+  Without a result, or without numbered requirements in the spec, it warns.
+  SPEX_COMPLIANCE_STRICT=1 turns these two warnings into a failure.
+
+  Commit reminder: a git commit on a feature branch whose spec has a
+  tasks.md, carrying code (not only specs/docs) and with no verification
+  recorded for the current code, gets a one-time reminder per session to
+  run /speckit-spex-gates-verify. Commits on main or other non-feature
+  branches never trigger it. The reminder looks at the checkout that the
+  commit goes to, also for "git -C <dir> commit" and "cd <dir> && git
+  commit". A recorded verification counts only for exactly the same code,
+  including executable bits. Records made by an older spex version, and
+  walkthrough results from it, count as out of date. After an update of spex,
+  refresh the project first (/spex:init --refresh, in Codex $cc-spex-init
+  --refresh), then verify again: the project's own copy of the scripts
+  writes the record.
 
   Extensions are managed via the specify CLI:
     specify extension enable <name>    Enable an extension
@@ -385,10 +441,14 @@ MULTI-AGENT SUPPORT
     Blocks are processed first, then inline tokens. Leftover markers
     trigger post-adaptation warnings.
 
+    Text that several harnesses share is stored once in
+    spex/scripts/adapters/shared-fragments.json. A token value refers to
+    it as {shared:name}.
+
     Mapping tables (v2.0.0 schema, "tokens" object):
       spex/scripts/adapters/claude/command-map.json   (full)
       spex/scripts/adapters/codex/command-map.json    (proof-of-concept)
-      spex/scripts/adapters/opencode/command-map.json  (stub)
+      spex/scripts/adapters/opencode/command-map.json  (full)
 
     Preview changes:
       ./spex/scripts/spex-adapt-commands.sh --dry-run claude .specify/extensions spex/scripts/adapters
@@ -418,7 +478,8 @@ BACKPRESSURE CONFIGURATION (.specify/extensions/spex/spex-config.yml)
     poll_interval_seconds: 60    # CI polling interval (default: 60)
 
   Per-task test checkpoints run during ship Stage 6 (implement).
-  Test command auto-detected: Makefile, package.json, go.mod, pytest, cargo.
+  Test command auto-detected: Makefile (test-fast, then test), package.json,
+  go.mod, pytest, cargo. Verify always runs the complete suite.
   Mid-impl review checkpoints at 1/3 and 2/3 (requires spex-deep-review, 3+ tasks).
   Agent leaderboard with MVP shown after every deep review run.
   At the end of the pipeline, ship presents a choice: submit PR, merge directly, or stop.
@@ -441,3 +502,9 @@ COMMON MISTAKES (do NOT use these)
 
   Rule: spex commands use /speckit-spex-* prefix (brainstorm, review, evolve).
         Spec-kit commands use /speckit-* prefix (specify, plan, implement).
+
+OPTIONAL TOOLS
+
+  yq  Reads extension config files (.specify/extensions/*/*.yml). Without it spex uses defaults
+      and prints one warning, so settings such as copilot: false have no effect.
+      Install: brew install yq | winget install MikeFarah.yq | https://github.com/mikefarah/yq
