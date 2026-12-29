@@ -7,6 +7,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.5.2] - 2026-12-25
+
+### Fixed
+
+- **Setup restores the hooks of the `git` extension.** When `.specify/extensions.yml` was lost, setup reported success but registered only the hooks of the spex extensions, so a new feature no longer got its own branch. Setup now registers the `git` hooks again and says so, or stops with an error. This also repairs a project where an earlier setup left them out. Hooks that you switched off or deleted stay that way. An `extensions.yml` that is not valid YAML is kept as `extensions.yml.broken`.
+
+- **Setup keeps your `git-config.yml`.** When `.specify/extensions/.registry` was lost, setup installed the `git` extension again and reset its settings, for example the branch numbering, without a message. The settings now come back exactly as they were, and hooks of `git` that you switched off stay off.
+
+- **Setup repairs an extension whose folder is missing.** When the folder of a spex extension under `.specify/extensions/` was lost, setup failed with "already installed" on every run, and `--refresh` could switch the extension off although `.specify/spex.json` selects it. When the folder of `git` was lost, setup reported success and `git` stayed broken. Setup now installs both again and names each one in a `NOTE:` line, because its settings are back to the defaults.
+
+## [6.5.1] - 2026-12-24
+
+### Fixed
+
+- **Setup keeps your `AGENTS.md`.** Setup for OpenCode replaced the whole file with the spex guidance, and so did `/spex:init --refresh` and `--update` when they ran in Codex or OpenCode. The guidance is now a marked block, as `$cc-spex-init` already wrote it for Codex, and everything around the block stays as it is. A file that an earlier version wrote is converted when its spex text was not edited. Content that was already overwritten has to come back from git. Setup for OpenCode now needs Python 3.
+
+- **OpenCode commands have no raw placeholders.** 18 files in `.opencode/commands` kept markers such as `{harness:spawn-worker}`, because setup looked for OpenCode skills, which do not exist, and most markers had no text for OpenCode. The commands now name the `question` tool and subagents, and ship reports its progress there. Run the setup again to replace the files.
+
+- **A new worktree works in Codex.** spex copied only `.specify/` and `.claude/` into it, so a Codex session started there had no `$speckit-*` skills and no project permissions. Worktrees created by specify, ship or adopt, and those fixed with `repair`, now also get `.agents/` and `.codex/`. For an existing worktree, run `$cc-spex-init --refresh` in it.
+
+- **The printed repair command runs.** The warning about a worktree without the spex setup told you to run `sh .../spex-worktree.sh repair`. The script needs bash, so this stopped with a syntax error on macOS. The warning and the documentation now say `bash`.
+
+- **A walkthrough with only skipped steps does not count as passed.** When every step of a runbook was skipped, its status was `passed`, the status line showed `WT ✓`, and finish reported a passed walkthrough. Its status is now `drafted` (`WT ◌ 0/N`), so verify reminds you and the walkthrough offers to run it. Finish says that no step was tried and goes on; it asks again only when the code has changed. A runbook that an earlier version recorded as passed is read the same way. One passed step is still enough when others were skipped.
+
+## [6.5.0] - 2026-12-24
+
+### Added
+
+- **Repair the spex setup in a manually created worktree.** A worktree created outside spex (for example with plain `git worktree add`) silently lacks the gitignored setup: no spex hooks fire, the status line is missing, and specs resolve from the bundled templates instead of the project's. The context hook now warns on every prompt when the tracked `.specify/spex.json` declares extensions but `.specify/extensions.yml` is missing, and names the fix: `speckit-spex-worktrees manage repair` inside a linked worktree (or the direct script invocation `bash <plugin>/scripts/spex-worktree.sh repair` when the extension command is missing), `/spex:init` in a plain clone. The new `repair` action copies the setup from the main checkout; it never overwrites an existing local setup, never moves state files, never writes the prepared marker, and preserves the worktree's own `.specify/feature.json` ([#74](https://github.com/rhuss/cc-spex/issues/74)).
+
+- **`make test` runs every safe suite.** It finds the suites by name, runs them one at a time (`JOBS=N` runs several at once), lists the failed ones at the end, and is part of `make release`. The suite that uninstalls the real plugin is left out. `tests/test_workflow_setup.sh` can run in parts (`--list-parts`).
+
+- **A fast test target for ship and deep review.** When a `Makefile` has a `test-fast` target, ship runs it after every task and deep review after every fix round instead of `make test`. Deep review stops tests after 300 seconds and counts that as a failure, so a slow suite could fail the gate on healthy code. Verification still runs the complete suite before the code lands. This repository has such a target: it leaves out eight slow suites and names them at the end.
+
+- **Finish says which verification it relies on.** When `/speckit-spex-finish` skips the verification because a pass is recorded for the current code, it prints when, at which commit and for which feature that pass was recorded.
+
+- **A script decides whether a feature complies with its spec.** The agent that ran `/speckit-spex-gates-verify` filled in the compliance result and drew the conclusion itself. It now writes the status of each requirement to `specs/<feature>/COMPLIANCE.md`, and `spex-compliance-gate.sh` compares that with the spec. An invented status, a forgotten requirement or a row without a requirement fails, and totals in the result are ignored. Only this script records a verification, and a run that does not pass removes the record of an earlier one. Without a result, or for a spec without numbered requirements, it warns; `SPEX_COMPLIANCE_STRICT=1` turns that into a failure. Run `/spex:init --refresh` to get the script into a project.
+
+### Changed
+
+- **Recorded verifications and walkthroughs count as out of date once.** The code fingerprint now includes the executable bit of each file, and a verification record stores the version of the fingerprint algorithm. Records and walkthrough results from an earlier version are reported as stale. Run `/spex:init --refresh` (Codex: `$cc-spex-init --refresh`) in the project first, because its own copy of the scripts writes the record, then `/speckit-spex-gates-verify` again. The commit reminder says so when it finds such a record.
+
+- **`$cc-spex-init` uses `./spex` only on request.** A `./spex` directory in the project came before the bundled source, so a cloned repository could bring its own setup code. Init now prints a note instead. To set up from the cc-spex repository itself, set `SPEX_SOURCE=./spex`.
+
+- **Submit explains the state file it leaves behind.** When submit stops after the verification, `.specify/.spex-state` stays for the next run. The message says so and names `/speckit-spex-clear`.
+
+### Fixed
+
+- **`/spex:init` keeps Codex working in a shared project.** `spex-init.sh` always set up Claude, so a `--refresh` or `--update` in a project declared for Codex removed all `speckit-spex-*` skills from `.agents/skills` and made `claude` the default integration. Init and refresh now honor `harness` in `.specify/spex.json`, keep and refresh every installed harness (Claude Code, Codex, OpenCode), and report them (`Harnesses: codex (default), claude`). `$cc-spex-init` had the same problem the other way round and now keeps the Claude Code skills. Running a refresh again repairs an affected project.
+
+- **`/spex:init --refresh` and `--update` fill in the harness placeholders.** Both skipped the adaptation step, so Claude skills such as `speckit-spex-ship` kept raw markers like `{harness:spawn-worker}`. The new `spex-harnesses.sh` renders and adapts the skills of each harness and is shared by the setup workflow, `spex-init.sh` and the init skill.
+
+- **The status line never runs text from a state file.** Numbers from `.specify/.spex-state` and from a runbook were evaluated by the shell, so a crafted value could run a command on every refresh. Only plain numbers in a sensible range are used now; anything else hides its segment. The status line also no longer starts Python on each refresh.
+
+- **The commit reminder looks at the right checkout.** It follows `git -C <dir> commit` and `cd <dir> && ... git commit` to the checkout that the commit goes to. The hooks no longer run a verification script that the project provides, and ignore a file system monitor or an embedded bare repository in the git configuration of the target.
+
+- **A refused or failed setup changes nothing silently.** The check for the `git` extension runs before anything is reinstalled, so a refusal keeps the enabled extensions and the stored selection. When a single extension cannot be installed or rendered, `/spex:init` shows the error and fails on every path, and no extension outside the selection stays enabled. Setup also works when its Python scripts lost their executable bit.
+
+- **Walkthrough fixtures do not leak.** A fixture that starts but cannot be recorded is stopped again, or the message has the command that stops it. The runbook location has to be inside the project, and all readers of a runbook agree on what a valid header is.
+
+- **A misplaced branch with an exact name can be repaired.** Finalize and adopt move a branch such as `my-topic` out of the main checkout when a worktree was prepared for that name.
+
+- **Evolve no longer starts a review inside a review.** When a code review leads to an evolve step, the review hooks of the follow-up implementation are skipped with a message. The mark expires after 2 hours, `/speckit-spex-clear` removes it, and ship never finishes with a skipped review. Evolve reads the persistence model with a script, so a mention in prose or in a code block does not count.
+
+- **A failed gate update no longer hides a finished implementation.** Review-code and deep review mark the feature as implemented in any case.
+
+- **A refresh keeps your extension settings.** `/spex:init --refresh`, `--update`, `$cc-spex-init` and the setup workflow reinstall every extension, which deleted `spex-config.yml` and reset `deep-review-config.yml`, `collab-config.yml`, `teams-config.yml` and `worktree-config.yml` to their defaults, so a setting such as `codex: false` was lost. Only the spex-detach configuration was kept. All of them now come back exactly as they were. A configuration that was never changed still follows the template of the new version.
+
+- **Boolean settings set to `false` are honoured** ([#56](https://github.com/rhuss/cc-spex/issues/56)). Config reads used `yq -r '.key // true'`, and `//` treats `false` like a missing key, so `copilot: false`, `coderabbit: false` and `codex: false` in `deep-review-config.yml` were ignored, as were `labels.enabled: false` (spex-collab) and `implement.test_between_tasks` / `implement.review_checkpoints` (ship). A per-stage `auto_commit.<stage>.enabled: false` also fell through to `auto_commit.default`. Each key is now read plainly and accepts true/yes/on and false/no/off in any letter case; any other value silently uses the default. The external-tool opt-outs guard both the detection and the review blocks of every tool (in Claude Code and OpenCode, the Codex part is an instruction to the agent instead of a script), and the external-tool CLI flags accepted by `review-code` (`--external`, `--coderabbit`, `--copilot`, `--codex` and their `--no-` counterparts) are forwarded to `deep-review`, which reads its own config and ignores tool settings passed as prompt text. When a config file exists but `yq` is missing (or the deep-review config is not valid YAML), one line says so and tells you how to install `yq`, and the extensions that read a config list `yq` as an optional tool. Covered by `tests/test_config_booleans.sh` (`make test-config-booleans`).
+
 ## [6.4.0] - 2026-12-16
 
 ### Changed

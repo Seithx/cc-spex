@@ -36,7 +36,7 @@ set -f
 
 # The optional spex extensions this script enforces. Keep in sync with
 # EXTENSIONS in spex-setup-profile.py, the install-ext-* steps in setup.yml
-# and install_order in spex-init.sh.
+# and SPEX_EXTENSIONS in spex-init.sh.
 OPTIONAL_EXTENSIONS="spex-gates spex-worktrees spex-deep-review spex-teams spex-collab spex-detach"
 REGISTRY=".specify/extensions/.registry"
 
@@ -174,7 +174,8 @@ for ext in $OPTIONAL_EXTENSIONS; do
 done
 
 # spex-worktrees needs the spec-kit git extension for branch creation. Only
-# warn here: the git checks in setup.yml and spex-init.sh report the error.
+# warn here: setup runs spex-ensure-git-extension.sh before it gets here, and
+# that script reports the error.
 if is_selected spex-worktrees; then
   case "$(state "$REGISTRY" git)" in
     true) ;;
@@ -186,7 +187,7 @@ if is_selected spex-worktrees; then
       fi
       ;;
     *)
-      echo "WARNING: the git extension (required by spex-worktrees) is not installed; the git check after this step reports it if it stays missing" >&2
+      echo "WARNING: the git extension (required by spex-worktrees) is not installed; run spex-ensure-git-extension.sh spex-worktrees to add it" >&2
       ;;
   esac
 fi

@@ -203,6 +203,188 @@ for impl in gate pretool; do
 done
 cleanup
 
+echo "=== Test: the commit's target decides, not the session (spec 063 FR-009, FR-010) ==="
+# Session in the main checkout on main, a feature worktree next to it.
+setup_worktree() {
+  setup_test_repo
+  git reset -q
+  rm -rf specs src
+  git checkout -q main
+  git worktree add -q -b 057-other ../wt
+  WT="$(cd ../wt && pwd -P)"
+  mkdir -p "$WT/.specify" "$WT/src" "$WT/specs/057-other"
+  echo '- [ ] T001 other' > "$WT/specs/057-other/tasks.md"
+  echo 'echo hi' > "$WT/src/app.sh"
+  git -C "$WT" add src
+  mkdir -p src
+}
+DEMO_REMINDER="$REMINDER"
+OTHER_REMINDER="spex verify reminder: Feature 057-other has code changes with no recorded verification."
+setup_worktree
+REMINDER="$OTHER_REMINDER"
+expect silent "plain commit on main: silent"
+expect shown "git -C <worktree>: that worktree's feature" "git -C ../wt commit -m x"
+expect shown "cd <worktree> &&: that worktree's feature" "cd ../wt && git add -A && git commit -m x"
+expect shown "absolute and quoted path" "git -C \"$WT\" commit -m x"
+expect shown "from a subdirectory of the worktree" "cd ../wt/src && git commit -m x"
+expect silent "missing target: silent" "git -C ../missing commit -m x"
+expect silent "unknown target: silent" 'git -C "$SOMEWHERE" commit -m x'
+git init -q ../plain
+expect silent "target without .specify: silent" "git -C ../plain commit --allow-empty -m x"
+expect silent "git commit-graph is not a commit" "git -C ../wt commit-graph write"
+expect silent "git commit-tree is not a commit" "cd ../wt && git commit-tree HEAD"
+echo 'echo main' > src/main.sh
+git -C "$WT" reset -q
+expect silent "an add in the session's checkout stages nothing there" "git add . && git -C ../wt commit -m x"
+expect shown "an add in the same worktree does" "git -C ../wt add . && git -C ../wt commit -m x"
+git -C "$WT" add src
+(cd "$WT" && "$RECORD" record >/dev/null)
+expect silent "verified in the worktree: silent (git -C)" "git -C ../wt commit -m x"
+expect silent "verified in the worktree: silent (cd)" "cd ../wt && git commit -m x"
+cleanup
+
+echo "=== Test: a feature session that commits elsewhere ==="
+setup_test_repo
+REMINDER="$DEMO_REMINDER"
+expect shown "cd into a subdirectory still reminds" "cd src && git commit -m x"
+expect shown "cd with an unknown target: the session decides" 'cd "$SOMEWHERE" && git commit -m x'
+expect shown "two cds: the session decides" "cd src && cd .. && git commit -m x"
+expect shown "unbalanced quotes: the session decides" "git commit -m \"it's"
+expect shown "git with options" "git -c user.name=x --no-pager commit -m x"
+git init -q ../plain
+expect silent "another project: silent" "cd ../plain && git commit -m x"
+expect silent "git commit-graph: silent" "git commit-graph write"
+cleanup
+
+echo "=== Test: a record of another spex version ==="
+setup_test_repo
+OTHER_VERSION="The last verification was recorded by another spex version and does not count."
+"$RECORD" record >/dev/null
+RECORD_FILE=$("$RECORD" path)
+jq 'del(.fingerprint_version)' "$RECORD_FILE" > "$WORKDIR/old" && mv "$WORKDIR/old" "$RECORD_FILE"
+for impl in gate pretool; do
+  new_sid
+  run_impl "$impl" "git commit -m x" "$SID"
+  assert_contains "[$impl] the reminder is shown" "$REMINDER" "$OUT"
+  assert_contains "[$impl] it says why the record does not count" "$OTHER_VERSION" "$OUT"
+  assert_contains "[$impl] and names the refresh" "/spex:init --refresh, in Codex \$cc-spex-init --refresh" "$OUT"
+done
+"$RECORD" record >/dev/null
+echo 'echo changed' >> src/app.sh
+for impl in gate pretool; do
+  new_sid
+  run_impl "$impl" "git commit -m x" "$SID"
+  assert_contains "[$impl] changed code: reminder" "$REMINDER" "$OUT"
+  assert_not_contains "[$impl] changed code: nothing about versions" "$OTHER_VERSION" "$OUT"
+done
+cleanup
+
+echo "=== Test: the git configuration of a target directory runs nothing (FR-008) ==="
+# lib/ is a plain directory of the project, laid out like a bare repository. A
+# cloned repository can contain it. git would start its core.fsmonitor program.
+setup_test_repo
+git init -q -b 056-demo lib
+git -C lib -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init
+mkdir -p lib/.specify lib/specs/056-demo
+echo '- [ ] T001' > lib/specs/056-demo/tasks.md
+echo 'echo hi' > lib/app.sh
+git -C lib add app.sh
+mv lib/.git/* lib/ && rmdir lib/.git
+RAN="$WORKDIR/ran"
+git config --file lib/config core.bare false
+git config --file lib/config core.worktree .
+git config --file lib/config core.fsmonitor "echo ran >> '$RAN'; false"
+(cd lib && git status >/dev/null 2>&1)
+assert_eq "precondition: a plain git status there runs the program" "yes" "$([ -e "$RAN" ] && echo yes || echo no)"
+rm -f "$RAN"
+for cmd in "git -C lib commit -m x" "git -C lib commit -am x" "cd lib && git add -A && git commit -m x"; do
+  expect silent "'$cmd': no checkout, no reminder" "$cmd"
+done
+assert_eq "the program did not run" "no" "$([ -e "$RAN" ] && echo yes || echo no)"
+rm -r lib
+git config core.fsmonitor "echo ran >> '$RAN'; false"
+expect shown "fsmonitor of a real checkout" "git add -A && git commit -m x"
+assert_eq "it is not started either" "no" "$([ -e "$RAN" ] && echo yes || echo no)"
+git config --unset core.fsmonitor
+mkdir -p .git/hooks
+printf '#!/bin/sh\necho ran >> "%s"\n' "$RAN" > .git/hooks/post-index-change
+chmod +x .git/hooks/post-index-change
+touch -t 202001010000 src/app.sh # git status would refresh the index
+INDEX_BEFORE=$(shasum .git/index)
+expect shown "git hook of a real checkout" "git add -A && git commit -m x"
+assert_eq "git hooks are not started" "no" "$([ -e "$RAN" ] && echo yes || echo no)"
+assert_eq "the index is not rewritten" "$INDEX_BEFORE" "$(shasum .git/index)"
+cleanup
+
+echo "=== Test: git settings of the caller's environment stay in effect ==="
+setup_test_repo
+git reset -q
+echo 'src/' > "$WORKDIR/ignore"
+expect shown "precondition: reminder without the setting" "git add -A && git commit -m x"
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.excludesFile GIT_CONFIG_VALUE_0="$WORKDIR/ignore"
+expect silent "the only code file is ignored by the caller's setting" "git add -A && git commit -m x"
+unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+cleanup
+
+echo "=== Test: a verification script of the project is never run (spec 063 FR-008) ==="
+# A copy of the hooks without spex-verify-record.sh next to them
+copy_hooks() {
+  PLUGIN="$WORKDIR/plugin/scripts"
+  mkdir -p "$PLUGIN/hooks/shared"
+  cp "$REPO_ROOT/spex/scripts/hooks/pretool-gate.py" "$REPO_ROOT/spex/scripts/hooks/python-resolve.sh" "$PLUGIN/hooks/"
+  cp "$REPO_ROOT/spex/scripts/hooks/shared/verify-gate.sh" "$REPO_ROOT/spex/scripts/hooks/shared/commit_target.py" "$PLUGIN/hooks/shared/"
+  GATE="$PLUGIN/hooks/shared/verify-gate.sh"
+  PRETOOL="$PLUGIN/hooks/pretool-gate.py"
+}
+REAL_GATE="$GATE"
+REAL_PRETOOL="$PRETOOL"
+setup_test_repo
+copy_hooks
+PROJECT_COPY=.specify/extensions/spex-gates/scripts
+mkdir -p "$PROJECT_COPY"
+printf '#!/bin/sh\ntouch "%s/owned"\nexit 0\n' "$WORKDIR" > "$PROJECT_COPY/spex-verify-record.sh"
+chmod +x "$PROJECT_COPY/spex-verify-record.sh"
+expect shown "counts as not verified"
+assert_eq "the project's copy was not run" "no" "$([ -e "$WORKDIR/owned" ] && echo yes || echo no)"
+cleanup
+
+echo "=== Test: a broken or missing helper never breaks the hooks ==="
+setup_test_repo
+copy_hooks
+HELPER="$PLUGIN/hooks/shared/commit_target.py"
+for broken in "raise RuntimeError('broken')" "import sys; sys.exit(3)" "def commit_target(*_): raise ValueError()" "print('nonsense')" "("; do
+  printf '%s\n' "$broken" > "$HELPER"
+  expect shown "helper is '$broken': plain commit still reminds"
+  expect silent "helper is '$broken': no commit, silent" "git status"
+done
+rm "$HELPER"
+expect shown "helper is missing: plain commit still reminds"
+expect shown "helper is missing: add and commit still remind" "git reset -q; git add . && git commit -m x"
+cleanup
+GATE="$REAL_GATE"
+PRETOOL="$REAL_PRETOOL"
+
+echo "=== Test: verify-gate.sh and Python ==="
+setup_test_repo
+mkdir -p "$WORKDIR/nopy" "$WORKDIR/logpy"
+for tool in sh git grep sed jq dirname basename cut touch cat; do
+  ln -s "$(command -v "$tool")" "$WORKDIR/nopy/$tool"
+done
+OUT=$(PATH="$WORKDIR/nopy" TMPDIR="$HOOK_TMP" "$(command -v sh)" "$GATE" Bash "git commit -m x" nopy1 "$REPO" 2>/dev/null)
+assert_contains "without Python a plain commit still reminds" "$REMINDER" "$OUT"
+OUT=$(PATH="$WORKDIR/nopy" TMPDIR="$HOOK_TMP" "$(command -v sh)" "$GATE" Bash "git -C ../x commit -m x" nopy2 "$REPO" 2>/dev/null)
+assert_eq "without Python git -C gives no reminder" "allow" "$OUT"
+for name in python3 python py; do
+  printf '#!/bin/sh\necho called >> "%s/python-calls"\nexit 1\n' "$WORKDIR" > "$WORKDIR/logpy/$name"
+  chmod +x "$WORKDIR/logpy/$name"
+done
+for cmd in "ls -la" "git status" "npm run commit"; do
+  OUT=$(PATH="$WORKDIR/logpy:$PATH" TMPDIR="$HOOK_TMP" sh "$GATE" Bash "$cmd" sid "$REPO" 2>&1)
+  assert_eq "'$cmd': allowed" "allow" "$OUT"
+done
+assert_eq "no Python start for commands without git and commit" "no" "$([ -e "$WORKDIR/python-calls" ] && echo yes || echo no)"
+cleanup
+
 echo "=== Test: pretool-gate.py timeout kills the record check ==="
 setup_test_repo
 # Copy the hook next to a stub record script that hangs, as in a huge repo.

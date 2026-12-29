@@ -82,7 +82,7 @@ Evaluate the rows top to bottom; the first matching row wins. Print the exact ou
 |---|---|---|
 | `SKIP_VERIFY` is true (`--no-verify`) | `Verification skipped (--no-verify).` | `VERIFY_RESULT=skipped-flag`, continue |
 | `GATES_ENABLED` is not `true` (the `spex-gates` entry in `.specify/extensions/.registry` is missing or disabled) | `Verification skipped: spex-gates is not enabled.` | `VERIFY_RESULT=skipped-no-gates`, continue |
-| `sh "$RECORD" check --feature "$FEATURE_DIR"` exits 0 (a pass is recorded for the current code state) | `Verification already passed for this code.` | `VERIFY_RESULT=already-verified`, continue (verify is not re-run) |
+| `sh "$RECORD" check --feature "$FEATURE_DIR"` exits 0 (a pass is recorded for the current code state) | `Verification already passed for this code.` then, on the next line, the output of `sh "$RECORD" describe --feature "$FEATURE_DIR"` (when, at which commit and for which feature the pass was recorded) | `VERIFY_RESULT=already-verified`, continue (verify is not re-run) |
 | `$FEATURE_DIR/spec.md` does not exist (`[ ! -f "$FEATURE_DIR/spec.md" ]`) and `AUTONOMOUS_MODE` is true | `Finish stopped: no spec found for verification.` then `Run /speckit-spex-finish --no-verify to land without verification.` | `VERIFY_RESULT=no-spec`, **stop** |
 | `$FEATURE_DIR/spec.md` does not exist and the run is interactive | Invoke `/speckit-spex-gates-verify --embedded` without a spec path, so verify resolves the spec through its normal selection (including its picker); then apply the result rows below. If verify reports `NO_SPEC`, print the no-spec stop message from the row above and **stop**. | see the result rows |
 | Invoke `/speckit-spex-gates-verify --embedded "$FEATURE_DIR/spec.md"` (append `--auto` when `AUTONOMOUS_MODE` is true); its gate result is PASS | `Verification passed.` | `VERIFY_RESULT=passed`, continue; set `VERIFY_RECORDED=false` when its result block has `warning: pass not recorded`, else `VERIFY_RECORDED=true` |
@@ -176,13 +176,14 @@ WT_STATUS=$(printf '%s' "$SHOW" | jq -r '.status // "missing"')
 WT_EXISTS=$(printf '%s' "$SHOW" | jq -r '.exists')
 WT_CURRENT=$(printf '%s' "$SHOW" | jq -r '.current')
 WT_TESTED_AT=$(printf '%s' "$SHOW" | jq -r '.tested_at // empty')
+WT_ALL_SKIPPED=$(printf '%s' "$SHOW" | jq -r '(.steps.total // 0) > 0 and .steps.skipped == .steps.total')
 ```
 
 When `WT_EXISTS` is `false` and `WT_STATUS` is not `not_testable`, treat the runbook as **missing**.
 
 ### Step 3: Apply the finish gate (FR-033, FR-033a)
 
-The walkthrough is advisory (FR-033): a recorded FAIL never hard-blocks finishing. Apply the table below using `WT_STATUS`, `WT_CURRENT`, and `AUTONOMOUS_MODE` (from the Ship Pipeline Guard). `--no-walkthrough` has already skipped this phase.
+The walkthrough is advisory (FR-033): a recorded FAIL never hard-blocks finishing. Apply the table below using `WT_STATUS`, `WT_CURRENT`, `WT_ALL_SKIPPED`, and `AUTONOMOUS_MODE` (from the Ship Pipeline Guard). `--no-walkthrough` has already skipped this phase.
 
 | `show` status | Interactive | Unattended (`AUTONOMOUS_MODE` true) |
 |---|---|---|
@@ -190,13 +191,14 @@ The walkthrough is advisory (FR-033): a recorded FAIL never hard-blocks finishin
 | `passed`, `current: false` | List `changed_files` and offer **rerun** (`/speckit-spex-walkthrough`) or **continue**. | Print the status and continue. |
 | `in_progress` | Offer **resume** (`/speckit-spex-walkthrough`) or **continue**. | Print the status and continue. |
 | `failed` | Show the failed step and offer **continue** or **stop**. | Print the status and continue. |
-| `drafted` | Offer **run now** (`/speckit-spex-walkthrough`), **later**, or **skip and mark done**. | Print the status and continue. |
+| `drafted`, every step skipped, `current: true` | Print "Walkthrough skipped: no step was tried." Never call it passed. Proceed. | Same. |
+| `drafted` (any other) | Offer **run now** (`/speckit-spex-walkthrough`), **later**, or **skip and mark done**. | Print the status and continue. |
 | `stale` | The spec changed after the walkthrough ran (spec 059 FR-031). Show `stale_reason` from `show` and offer **rerun** (`/speckit-spex-walkthrough`, refreshing the steps that touch the changed IDs) or **continue**. | Print the status and the reason, and continue. |
 | `not_testable` | Nothing to try by hand. Proceed. | Proceed. |
 | `unreadable` | Report it and offer **rerun** or **continue**. | Print the status and continue. |
 | missing | Run `/speckit-spex-walkthrough` (full session). | Run `/speckit-spex-walkthrough --draft` (draft only, no prompts). |
 
-**Skip and mark done (drafted row).** When the user picks **skip and mark done**, the walkthrough is consciously dismissed instead of left as an unfinished draft: mark every runbook step as `skipped` so the runbook records the decision (the status line then shows all steps skipped) and the gate resolves.
+**Skip and mark done (drafted row).** When the user picks **skip and mark done**, the walkthrough is consciously dismissed instead of left as an unfinished draft: mark every runbook step as `skipped` so the runbook records the decision and the gate resolves. The status stays `drafted`, because nothing was tried: only a runbook with at least one passed step counts as passed.
 
 ```bash
 RUNBOOK=$(printf '%s' "$SHOW" | jq -r '.path')

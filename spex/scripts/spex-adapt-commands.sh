@@ -5,13 +5,16 @@
 #
 # Arguments:
 #   harness      - claude | codex | opencode | generic
-#   commands-dir - installed .specify/extensions/ or generated skills directory
+#   commands-dir - installed .specify/extensions/, generated skills directory, or
+#                  .opencode/commands (flat speckit.*.md files)
 #   adapters-dir - path to spex/scripts/adapters/ source directory
 #
 # Behavior:
 #   Loads <adapters-dir>/<harness>/command-map.json and replaces {harness:key}
 #   inline tokens and {harness:key}...{/harness:key} block markers with values
-#   from the mapping table's "tokens" object. Uses temp directory for safe
+#   from the mapping table's "tokens" object. A value can contain
+#   {shared:<name>}: text that several harnesses have in common, stored once in
+#   <adapters-dir>/shared-fragments.json (optional file, no nesting). Uses temp directory for safe
 #   transforms. In --dry-run mode, outputs unified diff without modifying files.
 #   In --debug mode, outputs per-marker trace lines to stderr.
 
@@ -43,6 +46,24 @@ if ! jq empty "$MAPPING_TABLE" 2>/dev/null; then
   exit 1
 fi
 
+# Text shared by several harnesses. Every reference has to be known: a missing
+# one would silently drop instructions.
+SHARED_FRAGMENTS="$ADAPTERS_DIR/shared-fragments.json"
+FRAGMENTS="{}"
+if [ -f "$SHARED_FRAGMENTS" ]; then
+  if ! FRAGMENTS=$(jq -ce '.fragments | objects' "$SHARED_FRAGMENTS" 2>/dev/null); then
+    echo "ERROR: Malformed JSON in $SHARED_FRAGMENTS" >&2
+    exit 1
+  fi
+fi
+unknown=$(jq -r --argjson fragments "$FRAGMENTS" '
+  [.tokens // {} | .[] | strings | scan("\\{shared:[^}]*\\}")
+   | .[8:-1] | select(. as $name | $fragments | has($name) | not)] | unique | join(", ")' "$MAPPING_TABLE")
+if [ -n "$unknown" ]; then
+  echo "ERROR: Unknown shared fragment in $MAPPING_TABLE: $unknown" >&2
+  exit 1
+fi
+
 TMPDIR_WORK=$(mktemp -d "${TMPDIR:-/tmp}/spex-adapt-XXXXXX")
 trap 'rm -rf "$TMPDIR_WORK"' EXIT
 
@@ -55,18 +76,21 @@ HARNESS_ID=$(jq -r '.harness // ""' "$MAPPING_TABLE")
 TOKENS_DIR="$TMPDIR_WORK/.tokens"
 mkdir -p "$TOKENS_DIR"
 jq -r '.tokens // {} | keys[]' "$MAPPING_TABLE" 2>/dev/null | while IFS= read -r tkey; do
-  jq -j --arg key "$tkey" '.tokens[$key]' "$MAPPING_TABLE" > "$TOKENS_DIR/$tkey"
+  jq -j --arg key "$tkey" --argjson fragments "$FRAGMENTS" '
+    .tokens[$key]
+    | if type == "string" then gsub("\\{shared:(?<name>[^}]*)\\}"; $fragments[.name]) else . end
+  ' "$MAPPING_TABLE" > "$TOKENS_DIR/$tkey"
 done
 
 file_count=0
 changed_count=0
 
-for cmd_file in "$COMMANDS_DIR"/*/commands/*.md "$COMMANDS_DIR"/*/SKILL.md; do
+for cmd_file in "$COMMANDS_DIR"/*/commands/*.md "$COMMANDS_DIR"/*/SKILL.md "$COMMANDS_DIR"/speckit.*.md; do
   [ -f "$cmd_file" ] || continue
-  # A harness skill directory can also contain user/plugin skills. Leave
-  # marker-free skills byte-identical, including read-only files.
+  # A harness directory can also contain user/plugin skills and commands.
+  # Leave marker-free files byte-identical, including read-only ones.
   case "$cmd_file" in
-    */SKILL.md) grep -qE '\{/?harness:[a-z][a-z0-9-]*\}' "$cmd_file" || continue ;;
+    */SKILL.md|"$COMMANDS_DIR"/speckit.*) grep -qE '\{/?harness:[a-z][a-z0-9-]*\}' "$cmd_file" || continue ;;
   esac
   file_count=$((file_count + 1))
 
@@ -192,7 +216,7 @@ for cmd_file in "$COMMANDS_DIR"/*/commands/*.md "$COMMANDS_DIR"/*/SKILL.md; do
 done
 
 # Phase 3: Post-adaptation validation - scan for leftover markers
-for cmd_file in "$COMMANDS_DIR"/*/commands/*.md "$COMMANDS_DIR"/*/SKILL.md; do
+for cmd_file in "$COMMANDS_DIR"/*/commands/*.md "$COMMANDS_DIR"/*/SKILL.md "$COMMANDS_DIR"/speckit.*.md; do
   [ -f "$cmd_file" ] || continue
   rel_path="${cmd_file#"$COMMANDS_DIR"/}"
   dest="$TMPDIR_WORK/$rel_path"
@@ -207,7 +231,7 @@ for cmd_file in "$COMMANDS_DIR"/*/commands/*.md "$COMMANDS_DIR"/*/SKILL.md; do
 done
 
 if [ "$DRY_RUN" = true ]; then
-  for cmd_file in "$COMMANDS_DIR"/*/commands/*.md "$COMMANDS_DIR"/*/SKILL.md; do
+  for cmd_file in "$COMMANDS_DIR"/*/commands/*.md "$COMMANDS_DIR"/*/SKILL.md "$COMMANDS_DIR"/speckit.*.md; do
     [ -f "$cmd_file" ] || continue
     rel_path="${cmd_file#"$COMMANDS_DIR"/}"
     dest="$TMPDIR_WORK/$rel_path"
@@ -221,7 +245,7 @@ if [ "$DRY_RUN" = true ]; then
 fi
 
 # Copy transformed files into place (re-running setup restores neutral state on failure)
-for cmd_file in "$COMMANDS_DIR"/*/commands/*.md "$COMMANDS_DIR"/*/SKILL.md; do
+for cmd_file in "$COMMANDS_DIR"/*/commands/*.md "$COMMANDS_DIR"/*/SKILL.md "$COMMANDS_DIR"/speckit.*.md; do
   [ -f "$cmd_file" ] || continue
   rel_path="${cmd_file#"$COMMANDS_DIR"/}"
   dest="$TMPDIR_WORK/$rel_path"
