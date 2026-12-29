@@ -57,17 +57,31 @@ for candidate in ".claude/.spex-previous-statusline" "${CLAUDE_PROJECT_DIR:-.}/.
   fi
 done
 
+# Run the previous status line: a file path (possibly with spaces) runs directly, as before;
+# anything else is a command line such as `bash ~/.claude/statusline.sh --compact`, run
+# through a shell the way Claude Code runs statusLine.command itself.
+run_previous() {
+  local prev_cmd="$1"
+  if [ -f "$prev_cmd" ]; then
+    "$prev_cmd" 2>/dev/null
+  else
+    bash -c "$prev_cmd" 2>/dev/null
+  fi
+}
+
 get_chain_output() {
-  if [ -n "$CHAIN_FILE" ]; then
-    local prev_cmd
-    prev_cmd=$(cat "$CHAIN_FILE" 2>/dev/null)
-    if [ -n "$prev_cmd" ] && [ -f "$prev_cmd" ]; then
-      if [ -n "$STDIN_JSON" ]; then
-        echo "$STDIN_JSON" | "$prev_cmd" 2>/dev/null || true
-      else
-        "$prev_cmd" 2>/dev/null || true
-      fi
-    fi
+  [ -n "$CHAIN_FILE" ] || return 0
+  # Recursion guard: if the chained command itself calls this script (a wrapper around spex),
+  # the inner copy sees this variable and prints nothing instead of chaining forever.
+  [ -z "${SPEX_STATUSLINE_CHAINING:-}" ] || return 0
+  local prev_cmd
+  prev_cmd=$(cat "$CHAIN_FILE" 2>/dev/null)
+  [ -n "$prev_cmd" ] || return 0
+  export SPEX_STATUSLINE_CHAINING=1
+  if [ -n "$STDIN_JSON" ]; then
+    echo "$STDIN_JSON" | run_previous "$prev_cmd" || true
+  else
+    run_previous "$prev_cmd" || true
   fi
 }
 
@@ -114,6 +128,21 @@ if [ "$BANNER_MODE" = true ]; then
   RESET="" BOLD="" DIM="" CYAN="" BLUE="" GREEN="" YELLOW="" MAGENTA="" RED="" WHITE=""
 fi
 
+# Values from a state file or runbook go through this check before any
+# arithmetic: bash evaluates expressions such as a[$(cmd)] inside $((...)),
+# reads a leading 0 as octal, and a huge number would draw a huge bar.
+is_num() { # <value> <max digits>: plain decimal number without a leading zero
+  case "$1" in ''|*[!0123456789]*|0?*) return 1;; esac
+  [ "${#1}" -le "$2" ]
+}
+
+# Join state fields for `read` with a separator that is not whitespace. With
+# tabs, `read` would skip an empty field and shift all later ones.
+FIELD_SEP=$'\037'
+state_fields() { # <jq array expression>
+  echo "$STATE_JSON" | jq -r "$1"' | map(tostring | gsub("[\n\r\u001f]"; "?")) | join("\u001f")' 2>/dev/null
+}
+
 # --- Context window percentage (from stdin JSON) ---
 render_context() {
   if [ -z "$STDIN_JSON" ]; then
@@ -149,6 +178,38 @@ read_extensions() {
     short=$(echo "$names" | sed 's/^spex-//' | paste -sd ',' - | sed 's/,/, /g')
     printf " ${DIM}[%s]${RESET}" "$short"
   fi
+}
+
+# --- Runbook header ---
+# Prints "<total> <pending> <status>" for a runbook with a valid header, and
+# nothing otherwise. The header format belongs to serialize_frontmatter() in
+# spex-runbook-status.py, which also states the rule for a valid header.
+# tests/test_runbook_readers.sh checks that all readers follow it. This one is
+# awk, because starting Python on every refresh is too slow.
+read_runbook() { # <runbook file>
+  LC_ALL=C awk '
+    { sub(/\r$/, "") }
+    NR == 1 { if ($0 != "---") exit; next }
+    /^---/ { closed = 1; exit }
+    /^[ \t]*$/ { next }
+    !/^[A-Za-z0-9_]+:/ { exit }
+    {
+      colon = index($0, ":")
+      value = substr($0, colon + 1)
+      gsub(/^[ \t]+|[ \t]+$/, "", value)
+      header[substr($0, 1, colon - 1)] = value # the last one wins
+    }
+    END {
+      total = header["steps_total"]
+      if (!closed || !("status" in header) || !("mode" in header) || !("step_results" in header)) exit
+      if (total !~ /^(0|[1-9][0-9]*)$/ || length(total) > 6) exit
+      n = split(header["step_results"], results, ",")
+      for (i = 1; i <= n; i++) count[results[i]]++
+      status = header["status"]
+      # Only skipped steps: not a pass, see derive_status() there
+      if (status == "passed" && !count["passed"]) status = "drafted"
+      print total, count["pending"] + 0, status
+    }' 2>/dev/null < "$1" # in this order: also silent when the file is unreadable
 }
 
 # --- Flow mode ---
@@ -244,21 +305,17 @@ render_flow() {
   fi
 
   # Walkthrough indicator (WT), derived from runbook status for the feature.
-  # Hidden when no runbook exists. Resolve the status script next to this one.
-  local gate_wt=""
-  local RUNBOOK_STATUS
-  RUNBOOK_STATUS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/spex-runbook-status.sh"
-  if [ -x "$RUNBOOK_STATUS" ] && [ -n "$spec_dir" ]; then
-    local proj_root wt_json wt_exists wt_status
-    proj_root=$(dirname "$(dirname "$STATE_FILE")")
-    wt_json=$("$RUNBOOK_STATUS" show "$proj_root/$spec_dir" --no-git 2>/dev/null)
-    wt_exists=$(echo "$wt_json" | jq -r '.exists' 2>/dev/null)
-    if [ "$wt_exists" = "true" ]; then
-      wt_status=$(echo "$wt_json" | jq -r '.status' 2>/dev/null)
-      local wt_total wt_pending wt_done
-      wt_total=$(echo "$wt_json" | jq -r '.steps.total // 0' 2>/dev/null)
-      wt_pending=$(echo "$wt_json" | jq -r '.steps.pending // 0' 2>/dev/null)
+  # Hidden when no runbook exists or its header is not valid.
+  local gate_wt="" runbook proj_root
+  proj_root=$(dirname "$(dirname "$STATE_FILE")")
+  for runbook in "$proj_root/$spec_dir/RUNBOOK.md" "$proj_root/$spec_dir/.walkthrough/RUNBOOK.md"; do
+    [ -f "$runbook" ] || continue
+    local wt_total="" wt_pending="" wt_status="" wt_done
+    read -r wt_total wt_pending wt_status < <(read_runbook "$runbook")
+    if is_num "$wt_total" 6 && is_num "$wt_pending" 6; then
       wt_done=$((wt_total - wt_pending))
+      # More open steps than steps: there is no count to show
+      [ "$wt_done" -ge 0 ] || case "$wt_status" in passed|failed|in_progress) wt_status="" ;; esac
       case "$wt_status" in
         passed)      gate_wt="${GREEN}WT ✓ ${wt_done}/${wt_total}${RESET}" ;;
         failed)      gate_wt="${RED}WT ✗ ${wt_done}/${wt_total}${RESET}" ;;
@@ -267,7 +324,8 @@ render_flow() {
         stale)       gate_wt="${YELLOW}WT ⟳ 0/${wt_total}${RESET}" ;;
       esac
     fi
-  fi
+    break
+  done
 
   # Build output
   local gate_section="${gate_c} ${gate_s} ${gate_p} ${gate_r}"
@@ -289,23 +347,21 @@ render_flow() {
 render_ship() {
   # Extract all ship fields in one jq call
   local STAGE INDEX TOTAL ASK STATUS
-  read -r STAGE INDEX TOTAL ASK STATUS < <(
-    echo "$STATE_JSON" | jq -r '[.stage // "", .stage_index // "", .total_stages // 8, .ask // "smart", .status // "running"] | @tsv' 2>/dev/null
+  IFS="$FIELD_SEP" read -r STAGE INDEX TOTAL ASK STATUS < <(
+    state_fields '[.stage // "", .stage_index // "", .total_stages // 8, .ask // "smart", .status // "running"]'
   )
 
   if [ -z "$STAGE" ] || [ -z "$INDEX" ]; then
     exit 0
   fi
 
-  # Banner mode: an agent prints this text verbatim, so accept only plain
-  # values. Small decimal numbers only before arithmetic (bash would evaluate
-  # expressions such as a[$(cmd)], read a leading 0 as octal, and a huge
-  # index would draw a huge bar) and a stage without control or format
-  # characters.
+  # Invalid numbers hide the ship line (FR-002)
+  is_num "$INDEX" 2 && is_num "$TOTAL" 2 || exit 0
+  [ "$TOTAL" -ge 1 ] && [ "$INDEX" -le "$TOTAL" ] || exit 0
+
+  # Banner mode: an agent prints this text verbatim, so accept only a stage
+  # without control or format characters.
   if [ "$BANNER_MODE" = true ]; then
-    case "$INDEX" in ''|*[!0-9]*|0?*|???*) exit 0;; esac
-    case "$TOTAL" in ''|*[!0-9]*|0*|???*) exit 0;; esac
-    [ "$INDEX" -le "$TOTAL" ] || exit 0
     case "$STAGE" in *[!A-Za-z0-9_-]*) exit 0;; esac
   fi
 
@@ -367,8 +423,8 @@ render_ship() {
 render_watch() {
   # Extract watch fields in one jq call
   local PR_NUMBER CI_STATUS STARTED_AT TIMEOUT TRIAGE_COUNT FIX_ATTEMPTS
-  read -r PR_NUMBER CI_STATUS STARTED_AT TIMEOUT TRIAGE_COUNT FIX_ATTEMPTS < <(
-    echo "$STATE_JSON" | jq -r '[.pr_number // "", .last_ci_status // "pending", .watch_started_at // "", .watch_timeout_minutes // 30, .triage_count // 0, .ci_fix_attempts // 0] | @tsv' 2>/dev/null
+  IFS="$FIELD_SEP" read -r PR_NUMBER CI_STATUS STARTED_AT TIMEOUT TRIAGE_COUNT FIX_ATTEMPTS < <(
+    state_fields '[.pr_number // "", .last_ci_status // "pending", .watch_started_at // "", .watch_timeout_minutes // 30, .triage_count // 0, .ci_fix_attempts // 0]'
   )
 
   if [ -z "$PR_NUMBER" ] || [ -z "$STARTED_AT" ]; then
@@ -408,8 +464,9 @@ render_watch() {
     printf " ${DIM}|${RESET} ${MAGENTA}T:%s${RESET}" "$TRIAGE_COUNT"
   fi
 
-  # Show timeout warning if close to expiry
-  if [ "$elapsed_min" -ge "$((TIMEOUT - 5))" ] 2>/dev/null; then
+  # Show timeout warning if close to expiry. An invalid timeout hides only
+  # the warning (FR-002).
+  if is_num "$TIMEOUT" 6 && [ "$elapsed_min" -ge "$((TIMEOUT - 5))" ] 2>/dev/null; then
     printf " ${RED}${BOLD}⏰${RESET}"
   fi
 

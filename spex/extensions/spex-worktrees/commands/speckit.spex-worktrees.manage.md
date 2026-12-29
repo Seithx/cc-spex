@@ -1,7 +1,7 @@
 ---
 name: speckit.spex-worktrees.worktree
 description: Manage git worktrees for isolated feature development - create the worktree with the feature branch, list active worktrees, finish and cleanup
-argument-hint: "[list|prepare|finalize|adopt|ensure|finish|cleanup]"
+argument-hint: "[list|prepare|finalize|adopt|ensure|finish|cleanup|repair]"
 ---
 
 # Git Worktree Management for spex
@@ -15,12 +15,13 @@ It supports these actions:
 - **prepare**: Called by the `before_specify` hook (priority 1). Creates a worktree at the default branch's tip under a provisional name (`.pending-<short-name>-<random>`) and moves the session into it. The `git` extension's branch hook then creates the feature branch inside the worktree.
 - **finalize**: Called by the `after_specify` hook. Renames the provisional worktree directory after the branch, confirms `feature.json` and flow state, and keeps the session in the worktree. Falls back to **adopt** when prepare did not run.
 - **adopt** (alias: **create**): Legacy path. Moves a feature branch that is checked out in the main checkout into a new worktree.
+- **repair**: Copies the gitignored spex setup from the main checkout into this worktree when the context hook warned that it is missing. Refuses to overwrite an existing local setup.
 - **ensure**: Called by the `before_implement` hook. Verifies worktree isolation exists. If already in a worktree, proceeds silently. If not, offers **adopt**.
 - **list**: Shows all active feature worktrees with path, branch, and feature name, plus pending (provisional) worktrees.
 - **finish**: Merges the current worktree's branch into the default branch and removes the worktree. Use when implementation is complete.
 - **cleanup**: Detects stale worktrees (branch merged into the default branch, upstream gone, or a detached `HEAD` already in the default branch, whatever the branch is called), and pending worktrees left behind by an interrupted specify, and offers removal one at a time. **prepare** and **adopt** print the same findings as a notice when they create a worktree.
 
-The **prepare**, **finalize** and **adopt** actions delegate to a script. Do not re-implement its steps inline:
+The **prepare**, **finalize**, **adopt** and **repair** actions delegate to a script. Do not re-implement its steps inline:
 
 ```bash
 WORKTREE_SCRIPT=".specify/extensions/spex-worktrees/scripts/spex-worktree.sh"
@@ -35,6 +36,7 @@ Determine the action from the argument, and when there is no argument, from who 
 - If invoked with argument `prepare`: the action is **prepare**. Execute immediately, no confirmation needed.
 - If invoked with argument `finalize`: the action is **finalize**. Execute immediately, no confirmation needed.
 - If invoked with argument `adopt` or `create` (`create` is kept as an alias): the action is **adopt**. Execute immediately, no confirmation needed.
+- If invoked with argument `repair`: the action is **repair**. Execute immediately, no confirmation needed.
 - If invoked with argument `ensure`: the action is **ensure**. See Action: Ensure below.
 - If invoked with argument `finish`: the action is **finish**.
 - If invoked with argument `cleanup`: the action is **cleanup**.
@@ -126,8 +128,8 @@ It confirms the branch, renames the provisional `.pending-*` directory after the
 ### Step 2: Act on the result
 
 - **`WORKTREE_FINALIZED`**: run `cd '<path>'` with the path from the last output line. After an early-mode prepare this is a new path, because the provisional directory was renamed (only worktrees that `prepare` created are ever moved). The old `.pending-*` path no longer exists, so never reuse it. The session stays in the worktree.
-- **`WORKTREE_ADOPTED`**: the feature branch was checked out in the main checkout, either because prepare did not run, or because `speckit.git.feature` ran in the main checkout after prepare (a `NOTICE:` line says so; the unused prepared worktree was removed). The script ran the legacy **adopt** path. Run `cd '<path>'`.
-- **`WORKTREE_SKIPPED reason=prepared-worktree-exists`**: finalize ran in the main checkout (for example after a working-directory reset) while a prepared, not yet finalized worktree exists that does not clearly belong to the branch checked out there. The main checkout was left alone. Follow the `WARNING:` lines: usually `cd` into this feature's worktree (listed in the output) and run finalize again there.
+- **`WORKTREE_ADOPTED`**: the feature branch was checked out in the main checkout, either because prepare did not run, or because `speckit.git.feature` ran in the main checkout after prepare (a `NOTICE:` line says so; the unused prepared worktree was removed). The script ran the legacy **adopt** path. This also works for a branch whose name does not follow the feature pattern, when a worktree was prepared for exactly that name. Run `cd '<path>'`.
+- **`WORKTREE_SKIPPED reason=prepared-worktree-exists`**: finalize ran in the main checkout (for example after a working-directory reset) while a prepared, not yet finalized worktree exists that does not clearly belong to the branch checked out there, or that already has changes. The main checkout was left alone. Follow the `WARNING:` lines: usually `cd` into this feature's worktree (listed in the output) and run finalize again there.
 - **`WORKTREE_SKIPPED reason=branch-not-created`** (exit code 0): finalize ran inside a prepared worktree that is still detached, because `speckit.git.feature` did not run there or failed. Nothing was changed and there is no `cd` line. Do not treat the spec as finished: either run `speckit.git.feature` inside the worktree with the same short name and then run finalize again, or roll back as described in Action: Prepare, Step 4. Inside a ship pipeline this is a blocker.
 - **`WORKTREE_SKIPPED`** (any other reason): nothing to do. There is no `cd` line.
 - **Exit code 1**: show the `ERROR:` lines and stop.
@@ -148,8 +150,8 @@ Otherwise (interactive), the session stays in the worktree, so `/speckit-clarify
 │ To open a new session in the worktree instead:              │
 │   cd <worktree-path> && claude                              │
 │                                                             │
-│ The main checkout was not switched. Config (.claude/ and    │
-│ .specify/) has been copied into the worktree.               │
+│ The main checkout was not switched. The spex and agent      │
+│ configuration has been copied into the worktree.            │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -163,13 +165,31 @@ Legacy path for a feature branch that is checked out in the main checkout (a fea
 "$WORKTREE_SCRIPT" adopt
 ```
 
-The script commits only the feature's spec directory to the feature branch (never `git add -u`, never `brainstorm/`), switches the main checkout back to the default branch, creates the worktree, copies `.specify/` and `.claude/` (plus in-repo symlink targets), and moves the flow state into the worktree.
+The script commits only the feature's spec directory to the feature branch (never `git add -u`, never `brainstorm/`), switches the main checkout back to the default branch, creates the worktree, copies `.specify/`, `.claude/`, `.agents/` and `.codex/` (plus in-repo symlink targets), and moves the flow state into the worktree.
+
+When a worktree was prepared for exactly this branch name, and the branch was then checked out in the main checkout by mistake, adopt takes the state back from the unused worktree, removes that worktree and creates a new one with the branch. The name of the branch does not matter in this case. If the prepared worktree has changes, adopt changes nothing and answers `WORKTREE_SKIPPED reason=prepared-worktree-exists`. Follow the `WARNING:` lines then.
 
 - **`WORKTREE_CREATED path=<abs> branch=<name>`**: run `cd <path>` with the path from the last line. Show the completion box from Action: Finalize Step 3 (or the one-line pipeline message when `status == "running"`).
 - **`WORKTREE_READY`** or **`WORKTREE_SKIPPED`**: nothing to do. Show any `WARNING:` line.
 - **Exit code 1**: show the `ERROR:` lines and stop. Do not switch branches by hand.
 
 Do NOT write spex-detach exclude entries for the new worktree. Git's `.git/info/exclude` is shared across all worktrees via `git-common-dir`, so the worktree already sees exactly the stealth mode state of the main checkout. Stealth mode is toggled only through `/speckit-spex-detach-detach`.
+
+## Action: Repair
+
+User-invoked action for a worktree that spex did not prepare (for example one created with plain `git worktree add`). Run it from inside that worktree, typically right after the context hook warned that the checkout is not spex-initialized.
+
+```bash
+"$WORKTREE_SCRIPT" repair
+```
+
+When `$WORKTREE_SCRIPT` is missing, this checkout lacks the spex setup, which is exactly the situation repair addresses (the extension scripts are part of the gitignored per-checkout setup). Run the plugin's copy instead, the path named in the context-hook warning: `bash <plugin-root>/scripts/spex-worktree.sh repair`.
+
+The script refuses unless this is a linked worktree whose `.specify/spex.json` declares extensions and whose `.specify/extensions.yml` is missing, and the main checkout has the setup. It never writes the `spex-prepared` marker, never moves state files, and preserves this worktree's own `.specify/feature.json`.
+
+- **`WORKTREE_REPAIRED source=<abs>`**: tell the user the setup was copied from the main checkout and that a new session is needed for the status line to return.
+- **`WORKTREE_SKIPPED`**: nothing to do. Show the `WARNING:` line, which names the remedy (`/spex:init` when run in the main checkout or when no extension declaration exists).
+- **Exit code 1**: show the `ERROR:` lines and stop. The remedy is either fixing `.specify/spex.json` or running `/spex:init` in the main checkout first.
 
 ## Action: Ensure
 
@@ -193,9 +213,13 @@ If already in a worktree, stop here (success). Implementation can proceed.
 
 ```bash
 BRANCH_NAME=$(git rev-parse --abbrev-ref HEAD)
+# Not empty when prepare created a worktree for exactly this branch name
+PREPARED=$(grep -rlxF --include=spex-prepared "branch=$BRANCH_NAME" "$(git rev-parse --git-common-dir)/worktrees" 2>/dev/null)
 ```
 
-If the branch does NOT match the `NNN-feature-name` pattern, skip silently. This is not a feature branch, so worktree isolation does not apply.
+If `PREPARED` is not empty, the branch belongs into the worktree that was prepared for it, whatever its name looks like. Skip Step 3 and continue with Step 4: **adopt** replaces the unused worktree.
+
+Otherwise, if the branch does NOT match the `NNN-feature-name` pattern, skip silently. This is not a feature branch, so worktree isolation does not apply.
 
 ### Step 3: Check if a Worktree Already Exists for This Branch
 

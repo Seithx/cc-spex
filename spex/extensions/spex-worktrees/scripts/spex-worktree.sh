@@ -13,6 +13,11 @@
 #   spex-worktree.sh adopt
 #       Legacy path: move a feature branch checked out in the main checkout
 #       into a new worktree (finalize fallback, ensure action).
+#   In the main checkout, finalize and adopt also move a branch with any other
+#   name when prepare created a worktree for exactly that name.
+#   spex-worktree.sh repair
+#       Copy the spex setup from the main checkout into this linked worktree
+#       when it is missing. Refuses to overwrite an existing local setup.
 #   spex-worktree.sh stale
 #       Report-only: list the linked worktrees that are stale (branch merged
 #       into the default branch, upstream gone, or a detached HEAD reachable
@@ -49,6 +54,7 @@ Usage:
   spex-worktree.sh finalize
   spex-worktree.sh adopt
   spex-worktree.sh stale
+  spex-worktree.sh repair
 EOF
 }
 
@@ -253,10 +259,11 @@ display_path() {
 }
 
 # copy_config <src-root> <dst-root>: copy the gitignored configuration a
-# worktree needs. Per-session state files are excluded: only state that
-# belongs to the running specify is moved in (move_matching_state).
+# worktree needs: .specify/, and .claude/ (Claude Code) or .agents/ and .codex/
+# (Codex), whichever exist. Per-session state files are excluded: only state
+# that belongs to the running specify is moved in (move_matching_state).
 copy_config() {
-  local src="$1" dst="$2"
+  local src="$1" dst="$2" dir
   command -v rsync >/dev/null 2>&1 || { echo "ERROR: rsync is required to copy configuration" >&2; return 1; }
 
   if [ -d "$src/.specify" ]; then
@@ -264,24 +271,24 @@ copy_config() {
       --exclude='/.spex-state' --exclude='/.pr-triage-state.json' --exclude='/.*-state*' \
       "$src/.specify/" "$dst/.specify/" || return 1
   fi
-  if [ -d "$src/.claude" ]; then
-    rsync -a --exclude='/worktrees/' "$src/.claude/" "$dst/.claude/" || return 1
-  fi
+  for dir in .claude .agents .codex; do
+    [ -d "$src/$dir" ] || continue
+    rsync -a --exclude='/worktrees/' "$src/$dir/" "$dst/$dir/" || return 1
+  done
 
   # Only gitignored configuration comes from the source checkout. Tracked
-  # files under .specify/ and .claude/ go back to the worktree's own commit,
+  # files in these directories go back to the worktree's own commit,
   # so uncommitted edits in the main checkout (possibly another session's)
   # never reach the feature branch.
-  local dir
-  for dir in .specify .claude; do
+  for dir in .specify .claude .agents .codex; do
     if [ -n "$(git -C "$dst" ls-files -- "$dir" 2>/dev/null | head -1)" ]; then
       git -C "$dst" checkout -q -- "$dir" || return 1
     fi
   done
 
-  # Symlinks under .claude/ and .specify/ that point elsewhere inside the repo
-  # (for example .claude/skills -> ../.agents/skills/) dangle in a fresh
-  # worktree when their target is gitignored. Copy such targets.
+  # Symlinks in these directories that point elsewhere inside the repo (for
+  # example .claude/skills -> ../shared/skills/) dangle in a fresh worktree
+  # when their target is gitignored. Copy such targets.
   local link target rel
   while IFS= read -r link; do
     [ -n "$link" ] || continue
@@ -292,12 +299,12 @@ copy_config() {
       *) continue ;;
     esac
     case "$rel" in
-      .claude/*|.specify/*) continue ;;
+      .claude/*|.agents/*|.codex/*|.specify/*) continue ;;
     esac
     [ -e "$dst/$rel" ] && continue
     mkdir -p "$dst/$(dirname "$rel")" || return 1
     rsync -a "$target/" "$dst/$rel/" || return 1
-  done < <(cd "$src" && find .claude .specify -path '.claude/worktrees' -prune -o -type l -print 2>/dev/null || true)
+  done < <(cd "$src" && find .claude .agents .codex .specify -path '.claude/worktrees' -prune -o -type l -print 2>/dev/null || true)
   return 0
 }
 
@@ -1024,9 +1031,22 @@ find_own_prepared() {
   return 0
 }
 
-# finalize run in the main checkout while it is on feature branch <branch>.
+# prepared_for_exact_branch <branch>: true when prepare created a worktree for
+# exactly this branch name (--branch, GIT_BRANCH_NAME) that is not finalized.
+prepared_for_exact_branch() {
+  local line rest
+  [ -n "$1" ] || return 1
+  while IFS= read -r line; do
+    rest="${line#*$'\t'}"
+    [ "${rest%%$'\t'*}" = "$1" ] && return 0
+  done < <(list_prepared_worktrees)
+  return 1
+}
+
+# finalize_from_main <root> <branch> <status-word> <action>: finalize or adopt
+# run in the main checkout while it is on the feature branch <branch>.
 finalize_from_main() {
-  local root="$1" branch="$2" prepared own_path
+  local root="$1" branch="$2" status_word="$3" action="$4" prepared own_path
   prepared=$(list_prepared_worktrees)
   own_path=$(find_own_prepared "$branch" "$prepared")
 
@@ -1035,10 +1055,10 @@ finalize_from_main() {
     # then ran in the main checkout (for example after a working-directory
     # reset). The worktree is detached (the branch is checked out here) and
     # holds only copied configuration and state. When it is otherwise clean,
-    # hand the state back, remove it, and move the branch with adopt.
+    # adopt_impl hands the state back, removes it, and moves the branch.
     if ! prepared_worktree_unused "$own_path" "$root"; then
       echo "WORKTREE_SKIPPED reason=prepared-worktree-exists"
-      echo "WARNING: finalize ran in the main checkout on '$branch', and the worktree prepared for it at $own_path has changes. Nothing was changed."
+      echo "WARNING: $action ran in the main checkout on '$branch', and the worktree prepared for it at $own_path has changes. Nothing was changed."
       echo "Move the work into one place by hand: either commit the spec on '$branch' here, or remove $own_path."
       return 0
     fi
@@ -1049,24 +1069,17 @@ finalize_from_main() {
       # checkout's copy is kept as a backup. Any other state may belong to
       # another session, and removing the worktree would delete this run's
       # only copy, so stop.
-      if jq -e --arg b "$branch" '.mode == "flow" and ((.feature_branch // "") == "" or .feature_branch == $b)' \
+      if ! jq -e --arg b "$branch" '.mode == "flow" and ((.feature_branch // "") == "" or .feature_branch == $b)' \
            "$root/$STATE_REL" >/dev/null 2>&1; then
-        mv -f "$root/$STATE_REL" "$root/$STATE_REL.bak-$(printf '%s' "$branch" | tr '/' '_')" ||
-          die "could not back up $STATE_REL in the main checkout"
-      else
         echo "WORKTREE_SKIPPED reason=prepared-worktree-exists"
-        echo "WARNING: finalize ran in the main checkout on '$branch'. The worktree prepared for it at $own_path holds this run's $STATE_REL, and the main checkout has a different one. Nothing was changed."
-        echo "Decide which state belongs to this feature, remove the other, then run finalize again."
+        echo "WARNING: $action ran in the main checkout on '$branch'. The worktree prepared for it at $own_path holds this run's $STATE_REL, and the main checkout has a different one. Nothing was changed."
+        echo "Decide which state belongs to this feature, remove the other, then run $action again."
         return 0
       fi
     fi
-    if [ -f "$own_path/$STATE_REL" ]; then
-      mkdir -p "$root/.specify"
-      cp -p "$own_path/$STATE_REL" "$root/$STATE_REL" || die "could not copy $STATE_REL back from $own_path"
-    fi
-    git worktree remove --force "$own_path" >&2 || die "could not remove the unused prepared worktree $own_path"
+    ADOPT_REPLACES="$own_path"
     ADOPT_NOTE="NOTICE: speckit.git.feature ran in the main checkout instead of the prepared worktree; the unused worktree was removed and '$branch' was moved into a new one."
-    adopt_impl "WORKTREE_ADOPTED"
+    adopt_impl "$status_word"
     return 0
   fi
 
@@ -1075,14 +1088,14 @@ finalize_from_main() {
     # started from the main checkout by mistake. The main checkout may sit
     # on an unrelated old-flow feature branch then, so never adopt it.
     echo "WORKTREE_SKIPPED reason=prepared-worktree-exists"
-    echo "WARNING: finalize ran in the main checkout, but a prepared feature worktree exists. The main checkout was left alone."
+    echo "WARNING: $action ran in the main checkout, but a prepared feature worktree exists. The main checkout was left alone."
     echo "Change into the worktree of this feature and run finalize there:"
     printf '%s\n' "$prepared" | cut -f1 | sed 's/^/  /'
     return 0
   fi
 
   # prepare was skipped: fall back to the legacy move.
-  adopt_impl "WORKTREE_ADOPTED"
+  adopt_impl "$status_word"
 }
 
 cmd_finalize() {
@@ -1097,8 +1110,8 @@ cmd_finalize() {
 
   branch=$(current_branch)
   if ! in_linked_worktree; then
-    if is_feature_branch "$branch"; then
-      finalize_from_main "$root" "$branch"
+    if is_feature_branch "$branch" || prepared_for_exact_branch "$branch"; then
+      finalize_from_main "$root" "$branch" "WORKTREE_ADOPTED" "finalize"
       return 0
     fi
     echo "WORKTREE_SKIPPED reason=not-on-a-feature-branch"
@@ -1204,15 +1217,115 @@ cmd_finalize() {
   echo "cd $path"
 }
 
+# Copy the gitignored spex setup from the main checkout into a linked
+# worktree that spex did not prepare (issue #74). The extensions.yml
+# precondition is the guard: repair never overwrites an existing local
+# setup, never writes the spex-prepared marker and never moves state.
+cmd_repair() {
+  [ $# -eq 0 ] || { usage; exit 2; }
+  local root main fj=""
+
+  root=$(current_root) || die "not inside a git working tree"
+
+  if ! in_linked_worktree; then
+    echo "WORKTREE_SKIPPED reason=not-a-linked-worktree"
+    echo "WARNING: repair copies the spex setup into a linked worktree, and this is the main checkout. Nothing was changed; run /spex:init here if it is not initialized."
+    return 0
+  fi
+
+  if [ ! -f "$root/.specify/spex.json" ] ||
+     ! jq -e '(.extensions // []) | length > 0' "$root/.specify/spex.json" >/dev/null 2>&1; then
+    if [ -f "$root/.specify/spex.json" ] && ! jq empty "$root/.specify/spex.json" >/dev/null 2>&1; then
+      die "cannot read the extension declaration from .specify/spex.json"
+    fi
+    echo "WORKTREE_SKIPPED reason=no-extensions-declared"
+    echo "WARNING: .specify/spex.json declares no spex extensions, so there is no spex setup to adopt. Run /spex:init in the main checkout first."
+    return 0
+  fi
+
+  if [ -f "$root/.specify/extensions.yml" ]; then
+    echo "WORKTREE_SKIPPED reason=already-initialized"
+    echo "WARNING: .specify/extensions.yml already exists; repair never overwrites an existing local spex setup. Nothing was changed."
+    return 0
+  fi
+
+  main=$(main_root) || die "cannot find the main checkout"
+  if [ ! -f "$main/.specify/extensions.yml" ]; then
+    die "the main checkout at $main has no spex setup either; run /spex:init there first"
+  fi
+
+  if [ -f "$root/.specify/feature.json" ]; then
+    fj=$(mktemp) || die "could not back up .specify/feature.json"
+    if ! cp -p "$root/.specify/feature.json" "$fj"; then
+      rm -f "$fj"
+      die "could not back up .specify/feature.json"
+    fi
+  fi
+  if ! copy_config "$main" "$root"; then
+    [ -n "$fj" ] && rm -f "$fj"
+    die "could not copy the spex setup from $main"
+  fi
+  if [ -n "$fj" ]; then
+    if ! cp -p "$fj" "$root/.specify/feature.json"; then
+      rm -f "$fj"
+      die "could not restore .specify/feature.json"
+    fi
+    rm -f "$fj"
+  fi
+
+  echo "WORKTREE_REPAIRED source=$main"
+  echo "NOTICE: spex setup copied from the main checkout. Start a new session so the status line returns."
+}
+
 # Legacy move of a feature branch checked out in the main checkout into a
 # new worktree. Commits only the feature's spec directory before switching
 # the main checkout back to the default branch.
+#
+# ADOPT_REPLACES: set by finalize_from_main to the unused worktree that was
+# prepared for this branch, whatever the branch name looks like. It is removed
+# only after the spec commit and the switch to the default branch went well:
+# its marker is what makes a retry possible.
+ADOPT_REPLACES=""
+
+# replace_prepared_worktree <root> <branch>: hand the state of the unused
+# worktree back to the main checkout and remove the worktree. Prints an error
+# and returns 1 on failure, with everything as it was. The state in the main
+# checkout is the only copy until the new worktree exists, so it is not
+# redundant although adopt_impl has read the state already.
+replace_prepared_worktree() {
+  local root="$1" branch="$2" own="$ADOPT_REPLACES" backup=""
+  if [ -f "$own/$STATE_REL" ]; then
+    mkdir -p "$root/.specify"
+    if [ -f "$root/$STATE_REL" ]; then
+      backup="$root/$STATE_REL.bak-$(printf '%s' "$branch" | tr '/' '_')"
+      if ! mv -f "$root/$STATE_REL" "$backup"; then
+        echo "ERROR: could not back up $STATE_REL in the main checkout" >&2
+        return 1
+      fi
+    fi
+    if ! cp -p "$own/$STATE_REL" "$root/$STATE_REL"; then
+      rm -f "$root/$STATE_REL"
+      [ -z "$backup" ] || mv -f "$backup" "$root/$STATE_REL"
+      echo "ERROR: could not copy $STATE_REL back from $own" >&2
+      return 1
+    fi
+  fi
+  if ! git worktree remove --force "$own" >&2; then
+    if [ -f "$own/$STATE_REL" ]; then # its copy is still the original
+      rm -f "$root/$STATE_REL"
+      [ -z "$backup" ] || mv -f "$backup" "$root/$STATE_REL"
+    fi
+    echo "ERROR: could not remove the unused prepared worktree $own" >&2
+    return 1
+  fi
+}
+
 adopt_impl() {
   local status_word="$1" root branch default path
   root=$(current_root) || die "not inside a git working tree"
   branch=$(current_branch)
 
-  if ! is_feature_branch "$branch"; then
+  if [ -z "$ADOPT_REPLACES" ] && ! is_feature_branch "$branch"; then
     echo "WORKTREE_SKIPPED reason=not-on-a-feature-branch"
     return 0
   fi
@@ -1225,7 +1338,7 @@ adopt_impl() {
 
   default=$(resolve_default_branch) || { default_branch_error; exit 1; }
   path=$(compute_worktree_path "$branch") || exit 1
-  if [ -e "$path" ]; then
+  if [ -e "$path" ] && ! [ "$path" -ef "$ADOPT_REPLACES" ]; then
     echo "ERROR: target path already exists: $path" >&2
     echo "Remove it manually or choose a different base_path in $WORKTREE_CONFIG_REL" >&2
     exit 1
@@ -1251,9 +1364,12 @@ Assisted-By: 🤖 Claude Code" -- "$spec_dir") || die "committing $spec_dir to $
     fi
   fi
 
-  # Capture the flow state (gitignored) before switching branches.
+  # Capture the flow state (gitignored) before switching branches. The state
+  # of the worktree that is replaced is the original and wins.
   local state_content=""
-  if [ -f "$root/$STATE_REL" ]; then
+  if [ -n "$ADOPT_REPLACES" ] && [ -f "$ADOPT_REPLACES/$STATE_REL" ]; then
+    state_content=$(cat "$ADOPT_REPLACES/$STATE_REL")
+  elif [ -f "$root/$STATE_REL" ]; then
     state_content=$(cat "$root/$STATE_REL")
   fi
 
@@ -1261,21 +1377,33 @@ Assisted-By: 🤖 Claude Code" -- "$spec_dir") || die "committing $spec_dir to $
   # feature's pointer over to the default branch as an uncommitted change.
   # Reset it only when it holds exactly this feature's pointer; the value is
   # written into the worktree below.
-  local fj_rel=".specify/feature.json" fj_val=""
+  local fj_rel=".specify/feature.json" fj_val="" fj_content=""
   if (cd "$root" && git ls-files --error-unmatch -- "$fj_rel" >/dev/null 2>&1) &&
      ! (cd "$root" && git diff --quiet HEAD -- "$fj_rel"); then
     fj_val=$(jq -r '.feature_directory // empty' "$root/$fj_rel" 2>/dev/null || true)
     fj_val="${fj_val%/}"
     fj_val="${fj_val#"$root"/}"
     if [ "$fj_val" = "$spec_dir" ]; then
-      # Reset index and working tree (the pointer may be staged too).
+      # Reset index and working tree (the pointer may be staged too). A
+      # failure below writes it back, so a retry finds the same feature.
+      fj_content=$(cat "$root/$fj_rel")
       (cd "$root" && git checkout -q HEAD -- "$fj_rel") || true
     fi
   fi
 
   if ! git checkout -q "$default" >&2; then
+    [ -z "$fj_content" ] || printf '%s\n' "$fj_content" > "$root/$fj_rel"
     echo "ERROR: could not switch the main checkout back to $default" >&2
     echo "The repository remains on branch $branch. Resolve the conflict and retry." >&2
+    exit 1
+  fi
+
+  if [ -n "$ADOPT_REPLACES" ] && ! replace_prepared_worktree "$root" "$branch"; then
+    if git checkout -q "$branch" >&2; then
+      [ -z "$fj_content" ] || printf '%s\n' "$fj_content" > "$root/$fj_rel"
+    else
+      echo "The main checkout is on $default now." >&2
+    fi
     exit 1
   fi
 
@@ -1284,6 +1412,15 @@ Assisted-By: 🤖 Claude Code" -- "$spec_dir") || die "committing $spec_dir to $
     remove_partial_worktree "$path"
     echo "ERROR: failed to create worktree at $path" >&2
     echo "The repository is on $default. The feature branch $branch still exists." >&2
+    if [ -n "$ADOPT_REPLACES" ]; then
+      # finalize and adopt cannot repeat this: the marker is gone
+      echo "The unused worktree that was prepared for it is removed. To go on, fix the cause, then run in $root:" >&2
+      echo "  git worktree add '$path' '$branch'" >&2
+      echo "  mkdir -p '$path/.specify'" >&2
+      echo "  echo '{\"feature_directory\": \"$spec_dir\"}' > '$path/.specify/feature.json'" >&2
+      [ ! -f "$root/$STATE_REL" ] || echo "  mv '$root/$STATE_REL' '$path/$STATE_REL'" >&2
+      echo "Then run spex-worktree.sh repair in the new worktree, or /spex:init when it reports no-extensions-declared." >&2
+    fi
     exit 1
   fi
   if ! copy_config "$root" "$path"; then
@@ -1318,6 +1455,24 @@ Assisted-By: 🤖 Claude Code" -- "$spec_dir") || die "committing $spec_dir to $
 
 cmd_adopt() {
   [ $# -eq 0 ] || { usage; exit 2; }
+  local root branch gd
+  root=$(current_root) || die "not inside a git working tree"
+  branch=$(current_branch)
+  if in_linked_worktree; then
+    # The worktree that prepare created for exactly this branch is the right
+    # place, also when the name does not follow the pattern.
+    if gd=$(worktree_git_dir "$root") && [ -n "$branch" ] && ! is_feature_branch "$branch" &&
+       { [ "$(marker_field "$gd/$MARKER_PREPARED" branch)" = "$branch" ] ||
+         [ "$(marker_field "$gd/$MARKER_FINALIZED" branch)" = "$branch" ]; }; then
+      echo "WORKTREE_READY path=$root"
+      echo "cd $root"
+      return 0
+    fi
+  elif prepared_for_exact_branch "$branch"; then
+    # Never reached inside a linked worktree: it removes the prepared one.
+    finalize_from_main "$root" "$branch" "WORKTREE_CREATED" "adopt"
+    return 0
+  fi
   adopt_impl "WORKTREE_CREATED"
 }
 
@@ -1344,7 +1499,7 @@ cmd_stale() {
 main() {
   local sub="${1:-}"
   case "$sub" in
-    prepare|finalize|adopt|stale) ;;
+    prepare|finalize|adopt|stale|repair) ;;
     -h|--help) usage; exit 0 ;;
     *) usage; exit 2 ;;
   esac
@@ -1355,6 +1510,7 @@ main() {
     finalize) cmd_finalize "$@" ;;
     adopt) cmd_adopt "$@" ;;
     stale) cmd_stale "$@" ;;
+    repair) cmd_repair "$@" ;;
   esac
 }
 

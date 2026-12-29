@@ -12,8 +12,9 @@ Run the command from `<spex-init-command>` in the `<spex-context>` system remind
 - Remember the `DECLARATION_EXISTED=true` or `DECLARATION_EXISTED=false` line from the output (printed when the command runs without flags). Step 2 needs it.
 - If output contains `NEED_INSTALL`: show output, STOP.
 - If output contains `ERROR` or the script exits with a non-zero status other than `3` (`3` means `RESTART_REQUIRED`): show the error, STOP. Do not continue to Step 2, Step 3 or the restart advice.
+  - When init stops with `ERROR: ... has local edits and differs from .specify/templates/overrides/...`, show the message verbatim: a core template was edited in place while an override for it also exists. Nothing was changed. The user merges the edits into the override (or reverts the core template) and runs init again.
   - In particular, init exits with status `1` and `ERROR: spex-worktrees requires the spec-kit git extension` when `spex-worktrees` is enabled but the `git` extension cannot be enabled. Show the message with its two fixes: add the git extension (`specify extension add git` / `specify extension enable git`) and run `/spex:init` again, or re-run setup with an extension selection that leaves out `spex-worktrees` (the message shows the `specify workflow run ... -i extensions=...` command). Do not tell the user to disable `spex-worktrees` by hand.
-- If the command was run with `--refresh` or `--update` and output contains `RESTART_REQUIRED`: **SKIP Steps 2 and 3.** Templates and extensions were refreshed. When the project has a declaration (`.specify/spex.json`), the refresh re-applied its extension selection exactly (extensions toggled by hand are reset, and the output names every change); without a declaration, the enabled/disabled state of the installed extensions is preserved. No permission rules are added, but the refresh rewrites the legacy `Bash(*)`, `Read(*)`, `Edit(*)` and `Write(*)` rules that earlier spex versions wrote to the bare tool names (`Bash`, `Read`, `Edit`, `Write`, same meaning) in `.claude/settings.json` and `.claude/settings.local.json`, and prints one `Migrated: ...` line per changed file. Go directly to Step 4 and report that the refresh completed, including any `Enabled:`, `Disabled:`, `Migrated:` or `WARNING:` lines and any `Stealth mode: ...`, `Repaired stealth mode: ...` or `WARNING: stealth mode is NOT fully active` lines (with the paths listed below it) from the output. Tell the user to restart Claude Code.
+- If the command was run with `--refresh` or `--update` and output contains `RESTART_REQUIRED`: **SKIP Steps 2 and 3.** Templates and extensions were refreshed. When the project has a declaration (`.specify/spex.json`), the refresh re-applied its extension selection exactly (extensions toggled by hand are reset, and the output names every change); without a declaration, the enabled/disabled state of the installed extensions is preserved. No permission rules are added, but the refresh rewrites the legacy `Bash(*)`, `Read(*)`, `Edit(*)` and `Write(*)` rules that earlier spex versions wrote to the bare tool names (`Bash`, `Read`, `Edit`, `Write`, same meaning) in `.claude/settings.json` and `.claude/settings.local.json`, and prints one `Migrated: ...` line per changed file. Go directly to Step 4 and report that the refresh completed, including any `Harnesses:`, `NOTE:`, `Preserved:`, `Enabled:`, `Disabled:`, `Migrated:` or `WARNING:` lines and any `Stealth mode: ...`, `Repaired stealth mode: ...` or `WARNING: stealth mode is NOT fully active` lines (with the paths listed below it) from the output. Tell the user to restart Claude Code.
 - If output contains `READY` or `RESTART_REQUIRED`: **do not summarize yet**, go to Step 2.
 
 ## Step 2: Ask about extensions and permissions
@@ -45,29 +46,23 @@ Then apply the selections:
 ```bash
 set -e
 RESOLVED=$(python3 "<scripts>/spex-setup-profile.py" resolve --root "$PWD" \
-  --extensions "spex,<csv>" --legacy-permissions <permissions> [--harness claude])
+  --extensions "spex,<csv>" --legacy-permissions <permissions> \
+  [--harness "$(sh "<scripts>/spex-harnesses.sh" list | head -n 1)"])
 SELECTED=$(printf '%s' "$RESOLVED" | jq -r '.extensions | join(",")')
+sh "<scripts>/spex-ensure-git-extension.sh" "$SELECTED"
 sh "<scripts>/spex-apply-extensions.sh" "$SELECTED"
 rm -f .specify/.spex-detach-was-enabled
-case ",$SELECTED," in
-  *,spex-worktrees,*)
-    jq -e '.extensions.git.enabled == true' .specify/extensions/.registry >/dev/null 2>&1 ||
-      specify extension enable git >/dev/null 2>&1 || specify extension add git >/dev/null 2>&1 || true
-    jq -e '.extensions.git.enabled == true' .specify/extensions/.registry >/dev/null 2>&1 || {
-      echo "ERROR: spex-worktrees requires the spec-kit git extension" >&2
-      echo "Fix it with one of: specify extension add git, then run /spex:init again;" >&2
-      echo "or run /spex:init again with a selection that leaves out spex-worktrees." >&2
-      exit 1
-    } ;;
-esac
+sh "<scripts>/spex-harnesses.sh" render
 printf '%s' "$RESOLVED" | python3 "<scripts>/spex-setup-profile.py" persist --root "$PWD"
 ```
 
 Run the block as one Bash call so `set -e` stops it before `persist` when a step fails.
 
-- Pass `--harness claude` only when Step 1 printed `DECLARATION_EXISTED=false`. When it printed `DECLARATION_EXISTED=true`, leave the stored harness as it is.
+- Pass the `--harness` option (without the square brackets) only when Step 1 printed `DECLARATION_EXISTED=false`. It stores the harness Step 1 set up as the default: `claude`, or `codex` in a project that already used Codex. When it printed `DECLARATION_EXISTED=true`, leave the stored harness as it is.
+- `spex-harnesses.sh render` renders the selected extensions' skills for every harness installed in the project. Keep it after the enable steps.
 - Always start `--extensions` with `spex`, so choosing no optional extension yields only `spex`.
 - `--legacy-permissions` maps None to `safe`, Standard to `autonomous` and YOLO to `yolo` in `.specify/spex.json`.
+- `spex-ensure-git-extension.sh` runs before the selection is applied. When it refuses, no extension and no stored selection has changed.
 - If the block fails, the declaration is not written. Show the error and STOP. For `ERROR: spex-worktrees requires the spec-kit git extension`, offer the two fixes from Step 1: add the git extension and run `/spex:init` again, or choose again without `spex-worktrees`. Otherwise report the `Enabled:` / `Disabled:` lines in Step 4.
 
 **Permissions**: The `specify` CLI does not manage permissions. All Claude permission writes go through `spex-permissions.sh` in the same `<scripts>` directory. Do not edit `.claude/settings.json` yourself, and do not merge rules with your own `jq` calls. Run the block for the user's choice as one Bash call, copying the rule arguments verbatim (do not modify or rephrase the permission strings):
@@ -106,7 +101,7 @@ Check for any of these upstream superpowers skills: `test-driven-development`, `
 
 ## Step 4: Report
 
-Summarize: extensions enabled, permission level, and companion plugins detected. Relay every `Migrated:` and `WARNING:` line from the Step 1 and Step 2 output verbatim (for a full init as well as for `--refresh` and `--update`), so the user sees which permission rules were rewritten and which settings files were left alone. Tell the user to restart Claude Code if Step 1 said RESTART_REQUIRED, if a `Permissions configured in ... (<n> rules added)` line has n greater than 0, if a `Default mode set to ...` line appeared, or if any `Migrated:` line appeared.
+Summarize: extensions enabled, permission level, and companion plugins detected. Relay every `Harnesses:`, `NOTE:`, `Preserved:`, `Migrated:` and `WARNING:` line from the Step 1 and Step 2 output verbatim (for a full init as well as for `--refresh` and `--update`), so the user sees which permission rules were rewritten and which settings files were left alone. Tell the user to restart Claude Code if Step 1 said RESTART_REQUIRED, if a `Permissions configured in ... (<n> rules added)` line has n greater than 0, if a `Default mode set to ...` line appeared, or if any `Migrated:` line appeared.
 
 Stealth mode (spex-detach): when the output of Step 1 or of the Step 2 block contains `Stealth mode: ...`, `Repaired stealth mode: ...` or `WARNING: stealth mode is NOT fully active` lines, show them to the user verbatim, including the indented path lines below a warning. Never claim stealth mode is active unless a `Stealth mode: active` line was printed. A stealth-mode warning never stops init: report it and continue.
 

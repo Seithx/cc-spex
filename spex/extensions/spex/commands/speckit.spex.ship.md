@@ -148,12 +148,27 @@ ERROR: Invalid oversight level "X". Must be one of: always, smart, never
 1. Read config defaults from deep-review extension config:
    ```bash
    DEEP_REVIEW_CONFIG=".specify/extensions/spex-deep-review/deep-review-config.yml"
-   DEFAULT_CODERABBIT=$(yq -r '.external_tools.coderabbit // true' "$DEEP_REVIEW_CONFIG" 2>/dev/null)
-   DEFAULT_CODERABBIT=${DEFAULT_CODERABBIT:-true}
-   DEFAULT_COPILOT=$(yq -r '.external_tools.copilot // true' "$DEEP_REVIEW_CONFIG" 2>/dev/null)
-   DEFAULT_COPILOT=${DEFAULT_COPILOT:-true}
-   DEFAULT_CODEX=$(yq -r '.external_tools.codex // true' "$DEEP_REVIEW_CONFIG" 2>/dev/null)
-   DEFAULT_CODEX=${DEFAULT_CODEX:-true}
+   if [ -f "$DEEP_REVIEW_CONFIG" ] && ! command -v yq >/dev/null 2>&1; then
+     echo "spex: yq not found; $DEEP_REVIEW_CONFIG ignored, using defaults (install: brew install yq | winget install MikeFarah.yq | https://github.com/mikefarah/yq)" >&2
+   fi
+   DEFAULT_CODERABBIT=$(yq -r '.external_tools.coderabbit' "$DEEP_REVIEW_CONFIG" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+   case "$DEFAULT_CODERABBIT" in
+     true|yes|on) DEFAULT_CODERABBIT=true ;;
+     false|no|off) DEFAULT_CODERABBIT=false ;;
+     *) DEFAULT_CODERABBIT=true ;;
+   esac
+   DEFAULT_COPILOT=$(yq -r '.external_tools.copilot' "$DEEP_REVIEW_CONFIG" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+   case "$DEFAULT_COPILOT" in
+     true|yes|on) DEFAULT_COPILOT=true ;;
+     false|no|off) DEFAULT_COPILOT=false ;;
+     *) DEFAULT_COPILOT=true ;;
+   esac
+   DEFAULT_CODEX=$(yq -r '.external_tools.codex' "$DEEP_REVIEW_CONFIG" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+   case "$DEFAULT_CODEX" in
+     true|yes|on) DEFAULT_CODEX=true ;;
+     false|no|off) DEFAULT_CODEX=false ;;
+     *) DEFAULT_CODEX=true ;;
+   esac
    ```
 
 2. Start with config defaults:
@@ -354,6 +369,11 @@ When `--resume` is set:
    "$SHIP_STATE" resume --ask "<ask-level>"  # user passed --ask with --resume
    ```
    The output confirms `RESUMED stage=<stage> index=<N> ask=<level>`. Use the `ask` value from this output (not the one read in step 2) for the rest of the run. If the script fails (e.g., invalid level), **STOP** and report the error.
+
+7. Remove a marker that an interrupted evolve run may have left behind. It would make the code review skip itself:
+   ```bash
+   .specify/extensions/spex/scripts/spex-flow-state.sh nested-implement end
+   ```
 
 ## Start-From Logic
 
@@ -644,8 +664,15 @@ This stage runs in an isolated subagent to prevent context accumulation in the o
    Before spawning the subagent, check if per-task test checkpoints are enabled:
    ```bash
    SPEX_CONFIG=".specify/extensions/spex/spex-config.yml"
-   TEST_BETWEEN_TASKS=$(yq -r '.implement.test_between_tasks // true' "$SPEX_CONFIG" 2>/dev/null)
-   TEST_BETWEEN_TASKS=${TEST_BETWEEN_TASKS:-true}
+   if [ -f "$SPEX_CONFIG" ] && ! command -v yq >/dev/null 2>&1; then
+     echo "spex: yq not found; $SPEX_CONFIG ignored, using defaults (install: brew install yq | winget install MikeFarah.yq | https://github.com/mikefarah/yq)" >&2
+   fi
+   TEST_BETWEEN_TASKS=$(yq -r '.implement.test_between_tasks' "$SPEX_CONFIG" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+   case "$TEST_BETWEEN_TASKS" in
+     true|yes|on) TEST_BETWEEN_TASKS=true ;;
+     false|no|off) TEST_BETWEEN_TASKS=false ;;
+     *) TEST_BETWEEN_TASKS=true ;;
+   esac
    ```
 
    Build the test checkpoint instruction block (only when `TEST_BETWEEN_TASKS` is `true`):
@@ -658,6 +685,7 @@ This stage runs in an isolated subagent to prevent context accumulation in the o
    in tasks.md (before starting the next task), you MUST:
 
    1. Auto-detect the project's test command using this priority:
+      - If a Makefile exists with a 'test-fast' target: run 'make test-fast'
       - If a Makefile exists with a 'test' target: run 'make test'
       - If package.json exists with a 'test' script: run 'npm test'
       - If go.mod exists: run 'go test ./...'
@@ -680,9 +708,14 @@ This stage runs in an isolated subagent to prevent context accumulation in the o
    Check if mid-implementation review checkpoints should be enabled:
    ```bash
    DEEP_REVIEW_ENABLED=$(jq -r '.extensions["spex-deep-review"].enabled // false' .specify/extensions/.registry 2>/dev/null)
+   # Same spex-config.yml as the test_between_tasks read above, which already warned if yq is missing.
    SPEX_CONFIG=".specify/extensions/spex/spex-config.yml"
-   REVIEW_CHECKPOINTS=$(yq -r '.implement.review_checkpoints // true' "$SPEX_CONFIG" 2>/dev/null)
-   REVIEW_CHECKPOINTS=${REVIEW_CHECKPOINTS:-true}
+   REVIEW_CHECKPOINTS=$(yq -r '.implement.review_checkpoints' "$SPEX_CONFIG" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+   case "$REVIEW_CHECKPOINTS" in
+     true|yes|on) REVIEW_CHECKPOINTS=true ;;
+     false|no|off) REVIEW_CHECKPOINTS=false ;;
+     *) REVIEW_CHECKPOINTS=true ;;
+   esac
    TOTAL_TASKS=$(grep -c '^\- \[.\]' "$FEATURE_DIR/tasks.md" 2>/dev/null || echo 0)
    ```
 
@@ -791,6 +824,11 @@ This stage runs in an isolated subagent so the reviewer has no implementation co
    FEATURE_DIR=$(echo "$PREREQS" | jq -r '.FEATURE_DIR')
    ```
 
+   Then remove a leftover marker of an interrupted evolve run, so the review cannot be skipped:
+   ```bash
+   .specify/extensions/spex/scripts/spex-flow-state.sh nested-implement end
+   ```
+
 2. {harness:spawn-worker}. Do NOT pass external tool settings in the prompt. The deep-review skill reads its own config file (`deep-review-config.yml`) and determines which tools to run. Only pass explicit `--no-*` CLI flags if the user provided them at ship invocation time.
 
    ```
@@ -822,6 +860,8 @@ This stage runs in an isolated subagent so the reviewer has no implementation co
    ```
 
 3. When the subagent returns, capture its summary (compliance score, gate outcome, finding counts).
+
+   **A skipped review is not a review.** If the subagent reports `Review skipped:` instead of a compliance score and gate outcome, the code was **not reviewed**. Do not advance. Run `nested-implement end` as in step 1, increment `retries`, and run this stage again from step 2. This counts against the limit of 2 retries. After that, pause the pipeline.
 
    **CWD recovery (worktree):** Run the CWD recovery script (see "CWD Recovery After Subagents" above).
 
