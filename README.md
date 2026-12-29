@@ -1,6 +1,6 @@
 # cc-spex
 
-![Version](https://img.shields.io/badge/version-6.4.0-blue)
+![Version](https://img.shields.io/badge/version-6.5.2-blue)
 ![License](https://img.shields.io/badge/license-Apache%202.0-green)
 ![Claude Code](https://img.shields.io/badge/Claude%20Code-Plugin-purple)
 [![Builds on Superpowers](https://img.shields.io/badge/builds%20on-Superpowers-orange)](https://github.com/obra/superpowers)
@@ -115,9 +115,10 @@ Once a feature has completed tasks, evolve is spex's **flow-back** implementatio
 - **Supersede / retire markers**: a replaced requirement keeps its text and gains a trailing `**SUPERSEDED by <new-ID>**`, with the replacement added under a new ID; a dropped one is marked `**RETIRED**`. IDs are never reused, so the history stays followable.
 - **Revision notes**: each evolve session appends a dated entry to a `## Revision Notes` section in `spec.md` (and in `plan.md` when a design decision changes), so a reader can see what changed and why without consulting git history.
 - **Converge hand-off**: after the spec and plan edits, evolve runs `/speckit-converge` once. If the code already satisfies the live spec, converge reports converged and `tasks.md` is byte-identical; if work remains, converge appends a traced Convergence phase and implementation builds it, followed by one confirming converge.
+- **No review inside a review**: when a code review started the evolve session, the review hooks of the follow-up implementation are skipped with a message, and the outer review decides. Ship never counts a skipped review as done.
 - **Append-only `tasks.md`**: evolve never edits or regenerates `tasks.md`; only `/speckit-converge` appends to it, so every completed task keeps its mark.
 - **Stale checks reset**: when a session supersedes, retires, or adds requirements, evolve resets the clarify and review gates (the status line shows C/S/P/R as not passed again) and marks the walkthrough runbook stale (`WT ⟳ 0/N`), because those checks ran against the old spec. Finish and the walkthrough then offer to refresh and rerun it.
-- **Persistence model**: flow-back is the default (`Persistence model: flow-back` in the constitution). A project can instead declare `flow-forward` (delivered feature directories are immutable; changes go into a new feature directory) or `living-spec` (plan/tasks are regenerated only before any task is complete).
+- **Persistence model**: flow-back is the default (`Persistence model: flow-back` in the constitution). The declaration has to be a line of its own outside of code blocks; a mention in prose does not count. A project can instead declare `flow-forward` (delivered feature directories are immutable; changes go into a new feature directory) or `living-spec` (plan/tasks are regenerated only before any task is complete).
 
 ### Context Management
 
@@ -163,14 +164,19 @@ flowchart TD
 
     Verify -->|Yes| PhaseManager["phase-manager<br>Update REVIEWERS.md, create PR"]
     PhaseManager -->|"More phases"| Implement
-    PhaseManager -->|"All done"| ImplPR([PR #2+: Implementation])
+    PhaseManager -->|"All done"| Submit["/speckit-spex-submit<br>Push + create PR"]
+    PhaseManager -->|"All done, no PR"| Finish["/speckit-spex-finish<br>Verify + walkthrough + squash + merge"]
     Verify -->|Drift detected| Evolve["/speckit-spex-evolve<br>Reconcile"]
 
     Evolve -->|"Update spec"| ReviewSpec
     Evolve -->|"Fix code"| Implement
 
-    Ship -->|Chains all stages| ImplPR
+    Ship -->|"All stages done"| Submit
+    Ship -->|"All stages done, no PR"| Finish
 
+    Submit --> ImplPR([PR #2+: Implementation])
+    ImplPR -->|Approved| Finish
+    Finish --> Landed([Code on main])
 ```
 
 ## Quick Start
@@ -178,6 +184,7 @@ flowchart TD
 **Prerequisites:**
 1. [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed
 2. [Spec-Kit](https://github.com/github/spec-kit) installed (`uv tool install specify-cli --from git+https://github.com/github/spec-kit.git` or see their docs)
+3. Optional: [yq](https://github.com/mikefarah/yq) (`brew install yq` or `winget install MikeFarah.yq`). Spex reads its extension config files with it; without yq it uses defaults (and warns), so a setting such as `copilot: false` has no effect.
 
 **Install via Marketplace (recommended):**
 
@@ -235,7 +242,15 @@ $cc-spex-init --extensions spex-gates,spex-teams       # asks only about securit
 | `--security` | `safe`, `autonomous`, `yolo`, `interactive` | asks |
 | `--refresh`, `--update` | (no value) | off |
 
-A plain `$cc-spex-init` asks which extensions to enable and which security level to use, like `/spex:init` in Claude Code, whether or not the project already has `.specify/spex.json`. An `--extensions` or `--security` option answers its question (`interactive` means "ask"). `$cc-spex-init --refresh` (or `--update`) asks nothing and re-applies the stored selection and security from `.specify/spex.json`, or `recommended` and `safe` without one; it names the stored security level before it runs. In Codex, `--update` does not upgrade the `specify` CLI. For scripted or unattended runs (for example `codex exec`), pass `--refresh`, or both `--extensions` and `--security`, so no question is asked. `$cc-spex-init` always sets the declaration's `harness` to `codex`. The spex source is taken from `SPEX_SOURCE` when set, from `./spex` when you run it inside the cc-spex repository, and from the installed plugin otherwise. Start a new Codex session after init so the generated `$speckit-*` skills are discovered, then try `$speckit-spex-help`.
+A plain `$cc-spex-init` asks which extensions to enable and which security level to use, like `/spex:init` in Claude Code, whether or not the project already has `.specify/spex.json`. An `--extensions` or `--security` option answers its question (`interactive` means "ask"). `$cc-spex-init --refresh` (or `--update`) asks nothing and re-applies the stored selection and security from `.specify/spex.json`, or `recommended` and `safe` without one; it names the stored security level before it runs. In Codex, `--update` does not upgrade the `specify` CLI. For scripted or unattended runs (for example `codex exec`), pass `--refresh`, or both `--extensions` and `--security`, so no question is asked. `$cc-spex-init` always sets the declaration's `harness` to `codex`. The spex source is the installed plugin, or the directory in `SPEX_SOURCE` when that is set. A `./spex` directory in the project is never used on its own, because setup would run code from any repository you cloned; init prints a note when there is one. To set up from the cc-spex repository itself, set `SPEX_SOURCE=./spex`. Start a new Codex session after init so the generated `$speckit-*` skills are discovered, then try `$speckit-spex-help`.
+
+#### Codex and Claude Code in the same project
+
+Both can be set up side by side. Codex skills live in `.agents/skills`, Claude Code skills in `.claude/skills`, and every init or refresh renders both, each with its own harness-specific text. The `harness` in `.specify/spex.json` stays the default: `/spex:init` (also with `--refresh` or `--update`) in a project declared for Codex adds Claude Code next to Codex, keeps Codex as the default, and prints `Harnesses: codex (default), claude`. `$cc-spex-init` keeps an existing Claude Code setup the same way, and makes Codex the default. To switch the default, run setup with `-i integration=claude` (or `codex`); to drop a harness, switch the default away from it and run `specify integration uninstall <name>`.
+
+If an older `/spex:init --refresh` removed the `$speckit-spex-*` skills from a Codex project, run `/spex:init --refresh` or `$cc-spex-init --refresh` again to restore them.
+
+#### Updating
 
 To update later, run `codex plugin marketplace upgrade cc-spex` and run `$cc-spex-init --refresh` in your projects (or a plain `$cc-spex-init` to choose again).
 
@@ -243,7 +258,7 @@ To update later, run `codex plugin marketplace upgrade cc-spex` and run `$cc-spe
 
 Codex has no spex status line, so a `$speckit-spex-ship` run reports its progress in the conversation. At the start, after every stage change, and on pause, failure, resume and completion, the pipeline prints a one-line banner such as `🧬 ship 🔨 implement ▓▓▓▓▓▓▓░░ 7/8 🧠` (with `⏸ paused` or `✗ failed` appended when the run stops) and refreshes a checklist of the eight stages. Both come from `spex-ship-state.sh progress`, so they always match the state file.
 
-After a successful bootstrap, `$cc-spex-init` asks once per project whether to add spex progress to the Codex footer and terminal title. On yes it appends the built-in `task-progress` item to `[tui].status_line` and `[tui].terminal_title` in `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`), keeping everything else in the file, and asks for approval because the file lives outside the workspace. The footer and title then show `Tasks n/8` during ship runs (start a new Codex session first). On no, the answer is stored as `"codex_progress": "declined"` in `.specify/spex.json` and the question is not asked again. To add it by hand later, run `/statusline` and `/title` in Codex and select "task progress". The setup step reads TOML and needs Python 3.11 or newer (or the `tomli` package); without it the question is skipped and only this hint is shown. If `config.toml` is a symlink (for example from a dotfiles manager), the linked file is edited and the link is kept. Claude Code is unchanged: it keeps the spex status line and never sees the question.
+After a successful bootstrap, `$cc-spex-init` asks once per project whether to add spex progress to the Codex footer and terminal title. On yes it appends the built-in `task-progress` item to `[tui].status_line` and `[tui].terminal_title` in `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`), keeping everything else in the file, and asks for approval because the file lives outside the workspace. The footer and title then show `Tasks n/8` during ship runs (start a new Codex session first). On no, the answer is stored as `"codex_progress": "declined"` in `.specify/spex.json` and the question is not asked again. The answer belongs to the project, so it applies to everyone who uses it; remove that key to be asked again. To add it by hand later, run `/statusline` and `/title` in Codex and select "task progress". The setup step reads TOML and needs Python 3.11 or newer (or the `tomli` package); without it the question is skipped and only this hint is shown. If `config.toml` is a symlink (for example from a dotfiles manager), the linked file is edited and the link is kept. Claude Code is unchanged: it keeps the spex status line and never sees the question.
 
 #### Migrating from the thin cc-spex plugin
 
@@ -302,7 +317,8 @@ The active harness adapter remains responsible for applying or safely degrading 
 request.
 
 Codex setup writes only sentinel-owned sections. It merges `$`-prefixed Spex
-skill guidance into `AGENTS.md`. Safe removes no user policy. Autonomous writes
+skill guidance into `AGENTS.md`. OpenCode setup merges its own section the same
+way; the rest of the file stays yours. Safe removes no user policy. Autonomous writes
 a named `spex-project` permission profile to `.codex/config.toml`, explicitly
 uses `approval_policy = "on-request"`, and routes boundary requests to
 `approvals_reviewer = "auto_review"`; its bounded profile permits the workspace,
@@ -378,11 +394,19 @@ When a spec includes a `## Constants` section, the review-code gate automaticall
 
 The gate checks: value mismatches (spec says `5%`, code says `10%`), missing constants (declared in spec but absent in code), and consolidation (constants spread across multiple files instead of a single module). If the spec has no `## Constants` section, the check is silently skipped.
 
+#### Compliance gate
+
+The agent that verifies a feature does not decide whether it complies with the spec. It writes one row per requirement to `specs/<feature>/COMPLIANCE.md`, with the status `IMPLEMENTED` or `MISSING`. Then `spex-compliance-gate.sh` compares the rows with the requirements in `spec.md` and counts them itself. It fails on a missing requirement, any other status, a requirement without a row and a row without a requirement. Only this script records a verification, so finish and the commit reminder rely on a checked result.
+
+Without a result, the gate warns and lets the work pass, but records nothing. For a spec without numbered requirements (`FR-001`), it warns and checks only the statuses. Set `SPEX_COMPLIANCE_STRICT=1` to fail in both cases.
+
+The gate cannot see whether a status is true. A partial implementation that the agent marks as `IMPLEMENTED` is a matter for the code review.
+
 **`spex-deep-review`** (requires `spex-gates`): Multi-perspective code review with six specialized agents (correctness, architecture, security, production readiness, test quality, goal alignment). Critical and Important findings trigger an autonomous fix loop (up to 3 rounds). Integrates with CodeRabbit and Codex CLIs when available.
 
 **`spex-teams`** (experimental, requires `spex-gates`): Parallel implementation via Claude Code Agent Teams. When combined with `spex-deep-review`, review agents run in parallel.
 
-**`spex-worktrees`**: Git worktree isolation for feature development. `/speckit-specify` creates the worktree first (inside the project directory, under a provisional `.claude/worktrees/.pending-<short-name>-<random>` name that is renamed to `.claude/worktrees/<branch>` once the branch exists), copies `.claude/` and `.specify/` config to it, and moves the session into it. Only then does the `git` extension create the feature branch, inside the worktree, and the spec is written there. The main checkout never switches branches and its uncommitted changes are never touched, so other agent sessions working in it keep committing to the default branch. The session stays in the worktree after specify, so `/speckit-clarify` or `/speckit-plan` run next without a restart. This relies on agents dispatching the `before_specify` hooks by `priority` (the worktree hook has priority 1, the `git` branch hook 10). If an agent runs them in file order instead, the worktree step notices, restores the main checkout right away, and prints a `NOTICE`. Requires the spec-kit `git` extension (`/spex:init` fails without it). The default location keeps CWD stable across Claude Code subagent returns. Projects can override `base_path` in `worktree-config.yml` for external worktrees. Existing projects must run `/spex:init --refresh` once to register the new `before_specify` hook.
+**`spex-worktrees`**: Git worktree isolation for feature development. `/speckit-specify` creates the worktree first (inside the project directory, under a provisional `.claude/worktrees/.pending-<short-name>-<random>` name that is renamed to `.claude/worktrees/<branch>` once the branch exists), copies the `.specify/`, `.claude/`, `.agents/` and `.codex/` config to it, and moves the session into it. Only then does the `git` extension create the feature branch, inside the worktree, and the spec is written there. The main checkout never switches branches and its uncommitted changes are never touched, so other agent sessions working in it keep committing to the default branch. The session stays in the worktree after specify, so `/speckit-clarify` or `/speckit-plan` run next without a restart. This relies on agents dispatching the `before_specify` hooks by `priority` (the worktree hook has priority 1, the `git` branch hook 10). If an agent runs them in file order instead, the worktree step notices, restores the main checkout right away, and prints a `NOTICE`. Requires the spec-kit `git` extension (`/spex:init` fails without it). The default location keeps CWD stable across Claude Code subagent returns. Projects can override `base_path` in `worktree-config.yml` for external worktrees. Existing projects must run `/spex:init --refresh` once to register the new `before_specify` hook. A worktree created outside spex (for example with plain `git worktree add`) silently lacks this setup: no hooks fire, the status line is missing, and specs resolve from the bundled templates. The spex context hook warns about such a checkout on every prompt, and `/speckit-spex-worktrees-manage repair` copies the setup from the main checkout (it never overwrites an existing local setup). When a branch with an exact name (`GIT_BRANCH_NAME`) ends up in the main checkout although a worktree was prepared for it, finalize and adopt move it into its worktree, whatever the name looks like.
 
 **`spex-collab`** (requires `spex-gates`): Collaborative PR workflows for team-based spec-driven development. Generates `REVIEWERS.md` review guides that help PR reviewers complete reviews within 30 minutes, and manages implementation phases with pause points between them. Smart phase splitting estimates file count from plan.md (with a task-count heuristic fallback) and silently defaults to single-phase mode for small features (configurable via `phases.file_threshold` in collab-config.yml, default 20). For large features, adjacent small phases are merged to ensure each phase touches at least 10 files for meaningful review.
 
@@ -417,6 +441,26 @@ $cc-spex-init --extensions spex-gates,spex-teams                            # in
 
 Projects without `.specify/spex.json` keep the earlier `/spex:init --refresh`
 behavior: the enabled/disabled state of installed extensions is preserved.
+
+Setup checks the `git` extension before it reinstalls anything. When a selection
+with spex-worktrees is refused, the enabled extensions and the stored selection
+stay as they were. When a single extension cannot be installed, `/spex:init`
+shows the error and fails, and no extension outside the selection stays enabled.
+
+When `.specify/extensions.yml` was lost, setup also registers the hooks of an
+enabled `git` extension again, because they create the branch of a new feature.
+Hooks that you switched off or deleted in the file stay that way. When the
+folder of a spex extension or of the enabled `git` extension was lost, setup
+installs it again and names it in a `NOTE:` line, because its settings are back
+to the defaults.
+
+Every setup and refresh keeps your extension settings:
+`spex-config.yml`, `deep-review-config.yml`, `collab-config.yml`,
+`teams-config.yml`, `worktree-config.yml` and `spex-detach-config.yml` under
+`.specify/extensions/` come back exactly as they were, for example with
+`copilot: false`. A file that you never changed follows the template of the new
+version. The same holds for `git-config.yml` when setup has to install the `git`
+extension again, for example because `.specify/extensions/.registry` was lost.
 
 Every init run, including `/spex:init --refresh` and `--update`, also repairs
 Claude Code permission rules that earlier spex versions wrote. The legacy
@@ -470,17 +514,17 @@ These commands are provided by spex extensions and available after `/spex:init`.
 | `/speckit-spex-brainstorm` | spex | Refine a rough idea into a structured brainstorm document as input for `/speckit-specify`. `--sync`: archive completed brainstorms to `brainstorm/attic/` |
 | `/speckit-spex-ship` | spex | Run the full workflow autonomously |
 | `/speckit-spex-evolve` | spex | Reconcile spec/code drift with guided resolution; flow-back (supersede/retire markers, revision notes, append-only converge hand-off) once tasks are complete |
-| `/speckit-spex-clear` | spex | Clear stuck state, dismiss status line |
+| `/speckit-spex-clear` | spex | Clear stuck state, dismiss status line, remove the marker that an interrupted evolve leaves behind (it would skip reviews for up to 2 hours) |
 | `/speckit-spex-help` | spex | Show a quick reference for all commands |
 | `/speckit-spex-gates-review-spec` | spex-gates | Validate spec (fires automatically via hook) |
 | `/speckit-spex-gates-review-plan` | spex-gates | Review plan (fires automatically via hook) |
 | `/speckit-spex-gates-review-code` | spex-gates | Review code compliance (fires automatically via hook), includes spec-declared constants drift check |
 | `/speckit-spex-walkthrough` | spex | Try the feature: a testability check (one line and no files when nothing can be tried by hand), a tutorial-style `RUNBOOK.md` (each step says why, the exact command, and what you should see), then a co-pilot session where you run each command yourself (it lands on the clipboard) or let the agent run it with full expected-versus-actual output. Light and full fixture modes; advisory (never hard-blocks). `--draft` drafts without running; `--force` overrides a not-testable verdict; `<feature>` runs a drafted runbook later |
 | `/speckit-spex-submit` | spex | Push and create PR for team review. Runs verification, commits outstanding changes, creates PR with spec-linked body and REVIEWERS.md. `--watch`: monitor CI, auto-fix failures, triage review comments |
-| `/speckit-spex-finish` | spex | Verify + walkthrough gate + squash + merge/keep (land the code). Runs `/speckit-spex-gates-verify` first and stops before squash or merge when any gate fails (skips the run when a pass is already recorded for the current code). Then reads the runbook status (from `/speckit-spex-walkthrough`) and offers to run or resume it when it is not passed (a drafted runbook can also be skipped and marked done, recording every step as skipped), squashes commits with a conventional commit message, merges or keeps. When spex-detach enabled: archives specs to sibling repo and preserves the spec dir back to the main checkout before removing the worktree. `--no-verify`: skip verification. `--no-walkthrough`: skip the walkthrough gate |
-| `/speckit-spex-gates-verify` | spex-gates | Verification only (finish runs it first) |
+| `/speckit-spex-finish` | spex | Verify + walkthrough gate + squash + merge/keep (land the code). Runs `/speckit-spex-gates-verify` first and stops before squash or merge when any gate fails (skips the run when a pass is already recorded for the current code, and prints when, at which commit and for which feature it was recorded). Then reads the runbook status (from `/speckit-spex-walkthrough`) and offers to run or resume it when it is not passed (a drafted runbook can also be skipped and marked done, recording every step as skipped, which does not count as passed), squashes commits with a conventional commit message, merges or keeps. When spex-detach enabled: archives specs to sibling repo and preserves the spec dir back to the main checkout before removing the worktree. `--no-verify`: skip verification. `--no-walkthrough`: skip the walkthrough gate |
+| `/speckit-spex-gates-verify` | spex-gates | Verification only (finish runs it first). Writes the status of each requirement to `COMPLIANCE.md`; the [compliance gate](#compliance-gate) decides |
 | `/speckit-spex-deep-review-review` | spex-deep-review | Multi-perspective code review with 5 agents |
-| `/speckit-spex-worktrees-manage` | spex-worktrees | List, finish, or clean up git worktrees (prepare and finalize run as specify hooks) |
+| `/speckit-spex-worktrees-manage` | spex-worktrees | List, finish, clean up, or repair git worktrees (prepare and finalize run as specify hooks) |
 | `/speckit-spex-collab-reviewers` | spex-collab | Generate REVIEWERS.md review guide, offer `[Spec]` PR (fires automatically via hook) |
 | `/speckit-spex-collab-phase-split` | spex-collab | Present phase split proposal before implementation |
 | `/speckit-spex-collab-phase-manager` | spex-collab | Manage phase boundaries, PR creation, and REVIEWERS.md updates |
@@ -525,7 +569,7 @@ Pipeline state is persisted to `.specify/.spex-state`, so interrupted runs can b
 
 The ship pipeline includes two automated feedback mechanisms that catch problems early:
 
-**Per-task test checkpoints** (Stage 6): After completing each task during implementation, the test suite runs automatically. If tests fail, the agent attempts to fix the regression before moving to the next task (max 2 attempts). This prevents compounding breakage where tasks 3-5 build on a broken foundation from task 2. Disable with `implement.test_between_tasks: false` in `.specify/extensions/spex/spex-config.yml`.
+**Per-task test checkpoints** (Stage 6): After completing each task during implementation, the test suite runs automatically. If tests fail, the agent attempts to fix the regression before moving to the next task (max 2 attempts). This prevents compounding breakage where tasks 3-5 build on a broken foundation from task 2. When the full suite is slow, add a `Makefile` target `test-fast` with a subset: ship and the fix loop of deep review prefer it to `test`, and verification still runs the complete suite before the code lands. Disable the checkpoints with `implement.test_between_tasks: false` in `.specify/extensions/spex/spex-config.yml`.
 
 **Mid-implementation review checkpoints** (Stage 6): When `spex-deep-review` is enabled and a feature has 3 or more tasks, fresh-context correctness review agents are spawned at the 1/3 and 2/3 task completion marks. Each checkpoint reviews all code so far against the spec, focusing only on correctness (not architecture, security, or test quality). Findings are fixed before implementation continues, preventing drift from compounding across the remaining tasks. Checkpoint results are recorded in the state file so the final deep review can show a layer comparison of what each review layer caught. Disable with `implement.review_checkpoints: false` in `.specify/extensions/spex/spex-config.yml`.
 
@@ -755,15 +799,20 @@ All `/speckit-*` commands remain unchanged.
 
 ```bash
 make validate          # Validate plugin and marketplace schemas
+make test              # Run every safe suite, one at a time (JOBS=4 runs four at once)
+make test-fast         # All but the eight slow suites, about 2 minutes (used by ship and deep review)
 make test-codex-project  # Test Codex guidance, security profiles, and linked worktrees
 make test-codex-plugin   # Test the bundled Codex plugin and $cc-spex-init bootstrap
 make test-apply-extensions  # Test exact extension selection
+make test-multi-harness  # Test Codex and Claude Code side by side in one project
 make test-install      # Integration test: install from local marketplace
 make test-install-remote  # Integration test: install from GitHub marketplace
-make release           # Full release: validate, update marketplace.json, tag, push, bump to dev, reinstall
+make release           # Full release: validate, test, update marketplace.json, tag, push, bump to dev, reinstall
 ```
 
-The release process is fully automated via `make release`:
+`make test` finds every `tests/test_*.sh` and `tests/test_*.py` by name, so a new suite needs no other change. It leaves out `test_marketplace_install.sh`, which uninstalls the real plugin (`make test-install` runs it). `tests/run-suites.sh --list` prints the suites, and `tests/run-suites.sh test_verify_record` runs one. The slowest suite can run in parts: `tests/test_workflow_setup.sh --list-parts`. `make test-fast` is for frequent runs and prints what it left out. `make test` has to pass once before a merge.
+
+The release process is fully automated via `make release`, which runs the validation, `make test` and `make test-install` first:
 
 1. Reads the version from `VERSION` (must not be a `-dev` version)
 2. Sets that version in `.claude-plugin/marketplace.json`, `spex/.claude-plugin/plugin.json`, the Codex manifest `spex/.codex-plugin/plugin.json`, `spex/setup.yml`, `spex/bundle.yml` and `spex/VERSION` (the Codex marketplace entry in `.agents/plugins/marketplace.json` has no version field; Codex reads it from the manifest)

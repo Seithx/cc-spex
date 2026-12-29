@@ -93,6 +93,33 @@ FP_NEW=$("$STATUS" fingerprint)
 assert_ne "fingerprint changes when untracked file appears" "$FP_NEW" "$FP_CODE"
 cleanup
 
+# ─── Test: fingerprint includes the executable bit (spec 063 FR-007) ───
+echo "=== Test: fingerprint and file modes ==="
+setup_test_repo
+assert_eq "fingerprint-version" "2" "$("$STATUS" fingerprint-version)"
+echo 'echo hi' > spex/foo.sh
+echo 'echo other' > spex/other.sh
+git add -A && git commit -q -m "add files"
+FP_MODE=$("$STATUS" fingerprint)
+chmod +x spex/foo.sh
+assert_ne "gaining the executable bit changes the fingerprint" "$FP_MODE" "$("$STATUS" fingerprint)"
+chmod -x spex/foo.sh
+assert_eq "undoing it restores the old value" "$FP_MODE" "$("$STATUS" fingerprint)"
+echo 'echo bye' > spex/foo.sh
+assert_ne "a content change still changes it" "$FP_MODE" "$("$STATUS" fingerprint)"
+git checkout -q -- spex/foo.sh
+# With core.fileMode=false git takes the mode from the index. The index says
+# 755 and the file has no executable bit, so a copied and an empty index differ.
+git config core.fileMode false
+git update-index --chmod=+x spex/foo.sh
+FP_SEEDED=$("$STATUS" fingerprint)
+git update-index --assume-unchanged spex/other.sh
+FP_EMPTY=$("$STATUS" fingerprint)
+assert_eq "core.fileMode=false: copied and empty index agree" "$FP_SEEDED" "$FP_EMPTY"
+echo 'echo bye' > spex/foo.sh
+assert_ne "core.fileMode=false: a content change still changes it" "$FP_EMPTY" "$("$STATUS" fingerprint)"
+cleanup
+
 # ─── Test: locate --create ───
 echo "=== Test: locate --create ==="
 setup_test_repo
@@ -139,6 +166,28 @@ STEP_OUT=$("$STATUS" step specs/054-x/RUNBOOK.md 2 passed)
 assert_eq "step prints status json" "in_progress" "$(echo "$STEP_OUT" | jq -r .status)"
 "$STATUS" step specs/054-x/RUNBOOK.md 3 skipped >/dev/null
 assert_eq "passed when all passed or skipped" "passed" "$("$STATUS" show specs/054-x | jq -r .status)"
+cleanup
+
+# ─── Test: a run without a single passed step ───
+echo "=== Test: skipped steps alone are not a pass ==="
+setup_test_repo
+mkdir -p specs/054-x
+printf '# Try it: Thing\n\nbody\n' > specs/054-x/RUNBOOK.md
+"$STATUS" init specs/054-x/RUNBOOK.md --feature 054-x --mode light --steps 2
+"$STATUS" step specs/054-x/RUNBOOK.md 1 skipped >/dev/null
+assert_eq "in_progress while a step is open" "in_progress" "$("$STATUS" show specs/054-x | jq -r .status)"
+STEP_OUT=$("$STATUS" step specs/054-x/RUNBOOK.md 2 skipped)
+assert_eq "drafted when every step was skipped" "drafted" "$(echo "$STEP_OUT" | jq -r .status)"
+assert_eq "show agrees" "drafted 2" "$("$STATUS" show specs/054-x | jq -r '"\(.status) \(.steps.skipped)"')"
+assert_eq "list agrees" "drafted" "$("$STATUS" list specs | jq -r '.[0].status')"
+assert_contains "the status line names the skipped steps" "Status:** drafted · 2 of 2 steps (2 skipped)" "$(cat specs/054-x/RUNBOOK.md)"
+"$STATUS" step specs/054-x/RUNBOOK.md 2 passed >/dev/null
+assert_eq "one passed step is enough" "passed" "$("$STATUS" show specs/054-x | jq -r .status)"
+"$STATUS" step specs/054-x/RUNBOOK.md 2 skipped >/dev/null
+sed 's/^status: drafted$/status: passed/' specs/054-x/RUNBOOK.md > old.md && mv old.md specs/054-x/RUNBOOK.md
+assert_eq "a runbook that an earlier version recorded as passed" "drafted" "$("$STATUS" show specs/054-x | jq -r .status)"
+"$STATUS" steps specs/054-x/RUNBOOK.md 0 >/dev/null
+assert_eq "no steps left: nothing passed" "drafted" "$("$STATUS" show specs/054-x | jq -r .status)"
 cleanup
 
 # ─── Test: steps extend and truncate ───
@@ -383,6 +432,76 @@ NO_OUT=$("$STATUS" reset specs/054-x --reason "spec evolved"); NO_RC=$?
 assert_eq "exit 0" "0" "$NO_RC"
 assert_eq "reports reset false" "false" "$(echo "$NO_OUT" | jq -r .reset)"
 assert_eq "no runbook created" "absent" "$([ -f specs/054-x/RUNBOOK.md ] && echo present || echo absent)"
+cleanup
+
+# ─── Test: step keeps bytes that are not valid UTF-8 (spec 063 FR-015) ───
+echo "=== Test: invalid UTF-8 in a runbook ==="
+setup_test_repo
+mkdir -p specs/054-x
+printf '# Try it: Thing\n\nbody \377\376 end\n\fform feed\n' > specs/054-x/RUNBOOK.md
+"$STATUS" init specs/054-x/RUNBOOK.md --feature 054-x --mode light --steps 2
+"$STATUS" step specs/054-x/RUNBOOK.md 1 passed >/dev/null
+"$STATUS" mode specs/054-x/RUNBOOK.md full
+"$STATUS" reset specs/054-x >/dev/null
+printf 'body \377\376 end\n\fform feed\n' > expected-body
+assert_eq "the body is written back unchanged" "same" \
+  "$(tail -n 2 specs/054-x/RUNBOOK.md | cmp -s - expected-body && echo same || echo different)"
+assert_eq "the runbook is still readable" "stale" "$("$STATUS" show specs/054-x --no-git | jq -r .status)"
+for n in -1 1000000; do
+  RC=0; "$STATUS" init specs/054-x/RUNBOOK.md --feature 054-x --mode light --steps "$n" 2>/dev/null || RC=$?
+  assert_eq "init rejects $n steps" "2" "$RC"
+  RC=0; "$STATUS" steps specs/054-x/RUNBOOK.md "$n" 2>/dev/null || RC=$?
+  assert_eq "steps rejects $n" "2" "$RC"
+done
+cleanup
+
+# ─── Test: locate rejects spec directories outside the project (spec 063 FR-005) ───
+echo "=== Test: locate stays inside the project ==="
+locate_rejected() { # description spec-dir directory-that-must-not-get-a-scratch-folder
+  local rc=0 err
+  err=$("$STATUS" locate "$2" --create 2>&1 >/dev/null) || rc=$?
+  assert_eq "$1: exit 1" "1" "$rc"
+  assert_eq "$1: message" "locate: $2 is outside the project" "$err"
+  assert_eq "$1: nothing created" "absent" "$([ -e "$3/.walkthrough" ] && echo present || echo absent)"
+}
+setup_test_repo
+mkdir -p ../outside specs/054-x
+OUTSIDE="$(cd ../outside && pwd)"
+locate_rejected "parent path" "../outside" "$OUTSIDE"
+locate_rejected "parent path through the project" "specs/../../outside" "$OUTSIDE"
+locate_rejected "missing directory outside" "../missing" "../missing"
+locate_rejected "absolute path" "$OUTSIDE" "$OUTSIDE"
+locate_rejected "file system root" "/" "."
+ln -s "$OUTSIDE" specs/055-link
+locate_rejected "symlink that points outside" "specs/055-link" "$OUTSIDE"
+locate_rejected "below such a symlink" "specs/055-link/new" "$OUTSIDE/new"
+for inner in .walkthrough RUNBOOK.md .walkthrough/.gitignore .walkthrough/RUNBOOK.md; do
+  rm -rf specs/057-inner
+  mkdir -p "$(dirname "specs/057-inner/$inner")"
+  ln -s "$OUTSIDE/new" "specs/057-inner/$inner"
+  RC=0
+  ERR=$("$STATUS" locate specs/057-inner --create 2>&1 >/dev/null) || RC=$?
+  assert_eq "$inner is a symlink to the outside: rejected" \
+    "1 locate: specs/057-inner/$inner is outside the project" "$RC $ERR"
+done
+rm -r specs/057-inner
+assert_eq "nothing below the symlinks either" "" "$(ls -A "$OUTSIDE")"
+assert_eq "a missing directory inside the project is fine" "specs/056-new/RUNBOOK.md" \
+  "$("$STATUS" locate specs/056-new | jq -r .runbook)"
+assert_eq "relative to a subdirectory" "../specs/054-x/RUNBOOK.md" \
+  "$(cd specs && "$STATUS" locate ../specs/054-x | jq -r .runbook)"
+ln -s "$(pwd -P)" ../project-link
+LINKED="$(cd .. && pwd)/project-link"
+cd "$LINKED"
+assert_eq "project reached through a symlink" "specs/054-x/RUNBOOK.md" \
+  "$("$STATUS" locate specs/054-x --create | jq -r .runbook)"
+assert_eq "absolute path through the symlink" "$LINKED/specs/054-x/RUNBOOK.md" \
+  "$("$STATUS" locate "$LINKED/specs/054-x" | jq -r .runbook)"
+mkdir -p "$TMPDIR/plain/specs/001-a" && cd "$TMPDIR/plain"
+assert_eq "without git, the current directory is the project" "specs/001-a/RUNBOOK.md" \
+  "$("$STATUS" locate specs/001-a | jq -r .runbook)"
+locate_rejected "outside of git, parent path" "../outside" "$OUTSIDE"
+cd "$SCRIPT_DIR"
 cleanup
 
 # ─── Summary ───

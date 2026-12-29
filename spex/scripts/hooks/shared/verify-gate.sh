@@ -13,6 +13,9 @@
 #   - the reminder was not shown for this feature in this session yet
 #   - no verification is recorded for the current code
 #
+# All of this is decided by the checkout that the commit goes to, which
+# commit_target.py finds out for this script and for pretool-gate.py.
+#
 # Usage:
 #   result=$(sh verify-gate.sh <tool_name> <command> <session_id> <cwd>)
 #   # result is "context:<text>" or "allow"
@@ -35,7 +38,51 @@ allow() {
 
 # Only applies to Bash git commit commands in spex projects
 [ "$TOOL_NAME" = "Bash" ] || allow
-printf '%s\n' "$COMMAND" | grep -Eq '(^|[^[:alnum:]_])git[[:space:]]+commit([^[:alnum:]_-]|$)' || allow
+case "$COMMAND" in
+  *git*commit*) ;;
+  *) allow ;; # the usual case, decided without starting another process
+esac
+
+# --- Settings for every git call below --------------------------------------
+# This hook runs git in the directory that the command names, before the user
+# has approved the command. A cloned repository can contain a directory that is
+# laid out like a bare repository, with a configuration or a git hook that
+# starts a program. git 2.38 and newer ignore such a directory with
+# safe.bareRepository, the other two help with older versions. Without optional
+# locks, git status does not rewrite the user's index. pretool-gate.py does the
+# same.
+export GIT_OPTIONAL_LOCKS=0
+case "${GIT_CONFIG_COUNT:-}" in
+  ''|*[!0123456789]*|0?*|????*) GIT_CONFIG_COUNT=0 ;;
+esac
+for setting in safe.bareRepository=explicit core.fsmonitor=false core.hooksPath=/dev/null; do
+  export "GIT_CONFIG_KEY_$GIT_CONFIG_COUNT=${setting%%=*}" "GIT_CONFIG_VALUE_$GIT_CONFIG_COUNT=${setting#*=}"
+  GIT_CONFIG_COUNT=$((GIT_CONFIG_COUNT + 1))
+done
+export GIT_CONFIG_COUNT
+
+# --- Which checkout does the commit go to? ---------------------------------
+HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+TARGET=$(printf '%s' "$COMMAND" | sh "$HOOK_DIR/../python-resolve.sh" "$HOOK_DIR/commit_target.py" "$CWD" 2>/dev/null) || TARGET=""
+CR=$(printf '\r') # not every sed knows \r
+TARGET=$(printf '%s\n' "$TARGET" | sed "s/$CR\$//")
+KIND=$(printf '%s\n' "$TARGET" | sed -n 1p)
+STAGES=$(printf '%s\n' "$TARGET" | sed -n 3p)
+case "$KIND:$STAGES" in
+  none:*) allow ;;
+  session:true|session:false) ;;
+  target:true|target:false) CWD=$(printf '%s\n' "$TARGET" | sed -n 2p) ;;
+  *)
+    # No Python, or the helper failed: a plain `git commit` belongs to the
+    # session's directory.
+    printf '%s\n' "$COMMAND" | grep -Eq '(^|[^[:alnum:]_])git[[:space:]]+commit([^[:alnum:]_-]|$)' || allow
+    STAGES=false
+    if printf '%s\n' "$COMMAND" | grep -Eq '(^|[^[:alnum:]_])git[[:space:]]+add([^[:alnum:]_-]|$)' \
+      || printf '%s\n' "$COMMAND" | grep -Eq 'git[[:space:]]+commit[^;&|]*[[:space:]](-[a-zA-Z]*a[a-zA-Z]*|--all)([^[:alnum:]_-]|$)'; then
+      STAGES=true
+    fi
+    ;;
+esac
 [ -d "$CWD/.specify" ] || allow
 command -v git >/dev/null 2>&1 || allow
 
@@ -83,8 +130,7 @@ fi
 # --- Does the commit carry code? -------------------------------------------
 # At PreToolUse time `git add ... && git commit` and `git commit -a` have not
 # staged anything yet, so those look at all working tree changes.
-if printf '%s\n' "$COMMAND" | grep -Eq '(^|[^[:alnum:]_])git[[:space:]]+add([^[:alnum:]_-]|$)' \
-  || printf '%s\n' "$COMMAND" | grep -Eq 'git[[:space:]]+commit[^;&|]*[[:space:]](-[a-zA-Z]*a[a-zA-Z]*|--all)([^[:alnum:]_-]|$)'; then
+if [ "$STAGES" = "true" ]; then
   if STATUS=$(git -C "$CWD" status --porcelain -uall 2>/dev/null); then
     PATHS=$(printf '%s\n' "$STATUS" | cut -c4- | sed -e 's/.* -> //' -e 's/^"//' -e 's/"$//')
   else
@@ -117,12 +163,20 @@ fi
 # Skip if a verification pass is recorded for the current code state.
 # Runs last because it hashes the working tree; the cheap skips above go
 # first. Missing script or any error means "not verified" (the reminder fires).
-RECORD="$(dirname "$0")/../../spex-verify-record.sh"
-[ -f "$RECORD" ] || RECORD="$CWD/.specify/extensions/spex-gates/scripts/spex-verify-record.sh"
-if [ -f "$RECORD" ] && (cd "$CWD" && sh "$RECORD" check >/dev/null 2>&1); then
-  allow
+# Only the copy that is installed with this script counts, never one from the
+# project: a cloned repository could otherwise run its own code here.
+RECORD="$HOOK_DIR/../../spex-verify-record.sh"
+HINT=""
+if [ -f "$RECORD" ]; then
+  if RESULT=$(cd "$CWD" && sh "$RECORD" check 2>/dev/null); then
+    allow
+  fi
+  case "$RESULT" in
+    # Same text as OTHER_VERSION_HINT in pretool-gate.py
+    *'"reason": "fingerprint-version"'*) HINT=' The last verification was recorded by another spex version and does not count. If spex was updated, refresh the project first (/spex:init --refresh, in Codex $cc-spex-init --refresh), then verify again.' ;;
+  esac
 fi
 
 [ -z "$MARKER" ] || touch "$MARKER" 2>/dev/null || true
 
-echo "context:spex verify reminder: Feature $FEATURE has code changes with no recorded verification. Consider running /speckit-spex-gates-verify or /speckit-spex-finish before committing, or confirm with the user that they want to proceed without the final gate. (Shown once per session for this feature.)"
+echo "context:spex verify reminder: Feature $FEATURE has code changes with no recorded verification. Consider running /speckit-spex-gates-verify or /speckit-spex-finish before committing, or confirm with the user that they want to proceed without the final gate. (Shown once per session for this feature.)$HINT"

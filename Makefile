@@ -1,4 +1,4 @@
-.PHONY: validate install uninstall reinstall check-upstream test-hook test-install test-install-remote test-setup-profile test-codex-plugin test-apply-extensions test-permissions test-detach test-workflow-setup test-generated-trees test-walkthrough test-statusline test-flow-state test-ship-state test-adapt test-codex-progress test-worktree test-preserve-templates release migrate sync-scripts sync-scripts-check help
+.PHONY: validate install uninstall reinstall check-upstream test test-fast test-hook test-context-hook test-install test-install-remote test-setup-profile test-codex-plugin test-apply-extensions test-permissions test-detach test-workflow-setup test-generated-trees test-walkthrough test-statusline test-config-booleans test-flow-state test-ship-state test-adapt test-codex-progress test-worktree test-preserve-templates test-multi-harness test-compliance-gate release migrate sync-scripts sync-scripts-check help
 
 MARKETPLACE := spex-plugin-development
 PLUGIN := spex@$(MARKETPLACE)
@@ -10,6 +10,17 @@ OLD_PLUGIN := sdd@$(OLD_MARKETPLACE)
 validate:
 	claude plugin validate ./
 	claude plugin validate ./spex/
+
+# Every suite except the marketplace one, which uninstalls the real plugin.
+# JOBS=N runs N suites at once.
+JOBS ?= 1
+test:
+	@tests/run-suites.sh -j $(JOBS)
+
+# The suites that ship and deep review run after each task and fix round. They
+# prefer this target to `test`. A merge still needs `make test`.
+test-fast:
+	@tests/run-suites.sh --fast -j $(JOBS)
 
 test-setup-profile:
 	python3 -m unittest tests/test_setup_profile.py
@@ -43,6 +54,9 @@ test-ship-state:
 test-statusline:
 	@tests/test_ship_statusline.sh
 
+test-config-booleans:
+	@tests/test_config_booleans.sh
+
 test-flow-state:
 	@tests/test_flow_state.sh
 
@@ -55,9 +69,16 @@ test-codex-progress:
 test-worktree:
 	@tests/test_worktree.sh
 	@tests/test_init_worktrees_git.sh
+	@tests/test_ensure_git_extension.sh
 
 test-preserve-templates:
 	@tests/test_preserve_templates.sh
+
+test-multi-harness:
+	@tests/test_multi_harness.sh
+
+test-compliance-gate:
+	@tests/test_compliance_gate.sh
 
 test-walkthrough:
 	@tests/test_runbook_status.sh
@@ -107,13 +128,16 @@ test-hook:
 	@echo '{"prompt":"/spex:init","session_id":"test","cwd":"/tmp","hook_event_name":"UserPromptSubmit"}' | \
 		python3 spex/scripts/hooks/context-hook.py
 
+test-context-hook:
+	python3 -m unittest tests/test_context_hook.py
+
 test-install:
 	@./tests/test_marketplace_install.sh --local
 
 test-install-remote:
 	@./tests/test_marketplace_install.sh
 
-release: validate sync-scripts-check test-install
+release: validate sync-scripts-check test test-install
 	@VERSION=$$(cat VERSION 2>/dev/null | tr -d '[:space:]'); \
 	if [ -z "$$VERSION" ]; then \
 		echo "Error: VERSION file not found or empty"; exit 1; \
@@ -162,11 +186,14 @@ release: validate sync-scripts-check test-install
 	@$(MAKE) --no-print-directory reinstall
 
 # Script inventory: which canonical scripts (in spex/scripts/) belong to which extensions
-SCRIPTS_spex := spex-flow-state.sh spex-ship-state.sh spex-ship-state.py spex-ship-statusline.sh spex-finish-context.sh spex-worktree-cwd.sh spex-runbook-status.sh spex-runbook-status.py spex-runbook-check.sh spex-runbook-check.py spex-runbook-fixture.sh spex-runbook-clip.sh spex-finish-preserve-specs.sh spex-verify-record.sh
-SCRIPTS_spex_gates := spex-flow-state.sh spex-closeout-gate.sh spex-runbook-status.sh spex-runbook-status.py spex-verify-record.sh
+SCRIPTS_spex := spex-flow-state.sh spex-ship-state.sh spex-ship-state.py spex-ship-statusline.sh spex-finish-context.sh spex-worktree-cwd.sh spex-runbook-status.sh spex-runbook-status.py spex-runbook-check.sh spex-runbook-check.py spex-runbook-fixture.sh spex-runbook-clip.sh spex-finish-preserve-specs.sh spex-verify-record.sh spex-persistence-model.sh
+SCRIPTS_spex_gates := spex-flow-state.sh spex-closeout-gate.sh spex-compliance-gate.sh spex-runbook-status.sh spex-runbook-status.py spex-verify-record.sh
 SCRIPTS_spex_collab := spex-flow-state.sh
 SCRIPTS_spex_deep_review := spex-flow-state.sh detect-cc-review.sh
 SCRIPTS_spex_worktrees := spex-worktree.sh
+# The help text has one source; the copy ships with the core extension
+HELP_SOURCE := spex/docs/help.md
+HELP_COPY := spex/extensions/spex/docs/help.md
 EXTENSIONS := spex spex-gates spex-collab spex-deep-review spex-worktrees
 
 sync-scripts:
@@ -196,6 +223,7 @@ sync-scripts:
 			case "$$script" in *.sh) chmod +x "spex/extensions/$$ext/scripts/$$script";; esac; \
 		done; \
 	done
+	@cp $(HELP_SOURCE) $(HELP_COPY)
 	@echo "Script sync complete."
 
 # Helper targets to print script lists per extension (used by sync-scripts)
@@ -247,13 +275,17 @@ sync-scripts-check:
 			fi; \
 		done; \
 	done; \
+	if ! cmp -s "$(HELP_SOURCE)" "$(HELP_COPY)"; then \
+		echo "STALE: $(HELP_COPY) differs from $(HELP_SOURCE)"; \
+		fail=1; \
+	fi; \
 	if [ $$fail -eq 1 ]; then \
 		echo ""; \
-		echo "Extension scripts are out of sync with canonical sources."; \
+		echo "Extension scripts or the help file are out of sync with canonical sources."; \
 		echo "Run 'make sync-scripts' to fix."; \
 		exit 1; \
 	fi; \
-	echo "All extension scripts are in sync."
+	echo "All extension scripts and the help file are in sync."
 
 check-upstream:
 	cd spex && ./scripts/check-upstream-changes.sh
@@ -265,14 +297,18 @@ help:
 	@echo "  uninstall           - Remove plugin and marketplace"
 	@echo "  reinstall           - Full uninstall and reinstall"
 	@echo "  migrate             - Remove old sdd plugin/marketplace (run automatically by install)"
+	@echo "  test                - Run every safe suite, one at a time (JOBS=N for N at once; tests/run-suites.sh --list)"
+	@echo "  test-fast           - Run all but the eight slow suites (used by ship and deep review)"
 	@echo "  test-hook           - Test the context hook"
 	@echo "  test-install        - Integration test: install from local marketplace"
 	@echo "  test-codex-plugin   - Test the bundled Codex plugin and \$$cc-spex-init bootstrap"
 	@echo "  test-apply-extensions - Test exact extension selection (spex-apply-extensions.sh)"
+	@echo "  test-multi-harness  - Test Codex and Claude Code side by side in one project"
 	@echo "  test-permissions    - Test Claude permission rule apply/migrate (spex-permissions.sh)"
 	@echo "  test-detach         - Test spex-detach (verify/ensure, config preserve, init refresh path)"
+	@echo "  test-compliance-gate - Test the compliance gate (spex-compliance-gate.sh)"
 	@echo "  test-install-remote - Integration test: install from GitHub marketplace"
-	@echo "  sync-scripts        - Copy canonical scripts from spex/scripts/ to extension directories"
-	@echo "  sync-scripts-check  - Verify extension scripts match canonical sources (used by release)"
+	@echo "  sync-scripts        - Copy canonical scripts and the help file to the extension directories"
+	@echo "  sync-scripts-check  - Verify extension scripts and the help file match their sources (used by release)"
 	@echo "  release             - Full release: validate, sync-check, test, tag, push, bump to dev"
 	@echo "  check-upstream      - Check for upstream superpowers changes"

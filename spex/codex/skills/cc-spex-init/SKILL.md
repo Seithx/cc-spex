@@ -84,8 +84,14 @@ after `$cc-spex-init`, except `--refresh` and `--update`, and add the
 The bootstrap picks the Spex source in this order:
 
 1. `SPEX_SOURCE`, when it is set (an explicit local Spex source).
-2. `./spex` in the project, when the project is the cc-spex repository.
-3. The Spex source bundled with this plugin.
+2. The Spex source bundled with this plugin.
+
+A `./spex` directory in the project is not used on its own, because setup would
+run code from a cloned repository. When the bootstrap prints
+`NOTE: ./spex looks like a Spex source but is not used`, show that line to the
+user. Only when the user asks to set up from it (usually a spex maintainer in
+the cc-spex repository), run the bootstrap and `codex-progress.sh` again with
+`SPEX_SOURCE=./spex` in front of the command.
 
 If the bootstrap reports that the bundled source is missing or incomplete,
 show the error and stop. Do not fall back to cloning or downloading.
@@ -98,7 +104,9 @@ selection that leaves out `spex-worktrees`. Do not disable
 
 ## Defaults and overrides
 
-The harness is always `codex` unless the user passes `--integration`.
+The harness is always `codex` unless the user passes `--integration`. Other
+harnesses already installed in the project (for example Claude Code) are kept
+and refreshed next to it; show the `Harnesses: ...` line in your report.
 
 These defaults apply only to a `--refresh` or `--update` run on a project
 without `.specify/spex.json`:
@@ -132,8 +140,7 @@ except `spex-detach`, which is enabled only when named explicitly.
 
 Run this step only after the bootstrap succeeded, and only when the effective
 integration is `codex` (the default, `--integration codex`, or
-`--integration auto` when it resolved to Codex, which it does when run from
-Codex). Skip it when the bootstrap failed or the user passed another
+`--integration auto` when it resolved to Codex). Skip it when the bootstrap failed or the user passed another
 integration. There is no flag for it; the question is asked at most once per
 project.
 
@@ -160,7 +167,11 @@ project.
    output of `sh <absolute path>/scripts/codex-progress.sh snippet` instead and
    continue.
 6. On no, run `sh <absolute path>/scripts/codex-progress.sh decline --root "<project root>"`
-   and show the hint it prints, even when it exits non-zero.
+   and show the hint it prints, even when it exits non-zero. Tell the user that
+   the "no" is stored in the project, as `codex_progress` in
+   `.specify/spex.json`, so it applies to everyone who uses the project and
+   nobody is asked again. To undo it, remove that key from `.specify/spex.json`
+   and run `$cc-spex-init` again.
 
 Never edit the Codex configuration yourself; always go through the script.
 
