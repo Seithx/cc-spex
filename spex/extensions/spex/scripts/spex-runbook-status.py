@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """spex-runbook-status.py - Runbook status, freshness, and scratch location.
 
-Subcommands: fingerprint, locate, init, step, steps, mode, reset, show, list, not-testable.
+Subcommands: fingerprint, fingerprint-version, locate, init, step, steps, mode, reset, show, list, not-testable.
 Frontmatter and the human status line are written only by this script
 (Constitution VII). Stdlib only (no PyYAML). JSON goes to stdout; diagnostics
 to stderr.
@@ -28,6 +28,11 @@ FM_ORDER = [
 OPTIONAL_KEYS = ["stale_reason"]
 REQUIRED_KEYS = ["status", "mode", "steps_total", "step_results"]
 RESULTS = ("passed", "failed", "skipped", "pending")
+
+# Version of the algorithm in fingerprint(). Raise it whenever the same code
+# would get another fingerprint. spex-verify-record.sh stores it, so records of
+# an older algorithm count as stale. 1: blob and path. 2: mode, blob and path.
+FINGERPRINT_VERSION = 2
 
 
 def run(args, env=None, cwd=None):
@@ -123,6 +128,13 @@ def _excluded(path):
     return path.startswith("specs/") or path.startswith("brainstorm/")
 
 
+def _modes_are_stable():
+    """False with core.fileMode=false: git then takes modes from the index, and
+    code_tree() may start from a copied or an empty one."""
+    out = run(["git", "config", "--type=bool", "core.fileMode"])[1]
+    return out.strip() != "false"
+
+
 def fingerprint():
     tree = code_tree()
     if tree is None:
@@ -130,6 +142,7 @@ def fingerprint():
     rc, out = run(["git", "ls-tree", "--full-tree", "-r", tree])
     if rc != 0:
         return None
+    with_mode = _modes_are_stable()
     entries = []
     for line in out.splitlines():
         if "\t" not in line:
@@ -139,7 +152,8 @@ def fingerprint():
             continue
         parts = meta.split()
         if len(parts) >= 3:
-            entries.append(parts[2] + " " + path)
+            mode = parts[0] + " " if with_mode else ""
+            entries.append(mode + parts[2] + " " + path)
     entries.sort()
     return hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()
 
@@ -162,38 +176,56 @@ def changed_files(ref_commit):
 
 # ─── Frontmatter ───
 
+# serialize_frontmatter() below owns the header format. Two more scripts read it
+# and apply the same rule: spex-runbook-check.py and spex-ship-statusline.sh.
+# tests/test_runbook_readers.sh keeps them together.
+#
+# The rule: the first line is `---`, and the header ends at the next line that
+# starts with `---`. Every other line is blank or `key:` with an optional value.
+# The last one of a repeated key wins, and spaces around a value do not count.
+# REQUIRED_KEYS exist, and steps_total is a plain decimal number.
+STEPS_TOTAL_RE = re.compile(r"(0|[1-9][0-9]{0,5})")
+MAX_STEPS = 999999
+
+
+def read_text(path):
+    """Read a runbook. Bytes that are not valid UTF-8 are kept (surrogateescape)
+    and written back unchanged by write_runbook."""
+    with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+        return f.read().replace("\r\n", "\n")
+
+
 def split_frontmatter(text):
     """Return (status, fm_dict_or_None, body) where status is
     'none', 'ok', or 'invalid'."""
-    if not text.startswith("---"):
+    # Not splitlines(): it also splits at form feeds and other separators
+    lines = text.split("\n")
+    if lines[0] != "---":
         return "none", None, text
-    m = re.match(r"^---\n(.*?)\n---\n?(.*)$", text, re.DOTALL)
-    if not m:
+    end = next((i for i, line in enumerate(lines) if i and line.startswith("---")), None)
+    if end is None:
         return "none", None, text
-    fm_text, body = m.group(1), m.group(2)
+    rest = lines[end][3:]
+    body = "\n".join(([rest] if rest else []) + lines[end + 1:])
     fm = {}
-    for line in fm_text.splitlines():
-        if not line.strip():
+    for line in lines[1:end]:
+        if not line.strip(" \t"):
             continue
-        mm = re.match(r"^([A-Za-z0-9_]+):\s?(.*)$", line)
+        mm = re.match(r"([A-Za-z0-9_]+):(.*)", line, re.DOTALL)
         if not mm:
             return "invalid", None, body
-        fm[mm.group(1)] = mm.group(2)
+        fm[mm.group(1)] = mm.group(2).strip(" \t")
     return "ok", fm, body
 
 
 def parse_runbook(path):
     """Return ('ok', fm, body) or ('unreadable', None, None)."""
-    with open(path, encoding="utf-8") as f:
-        text = f.read()
-    status, fm, body = split_frontmatter(text)
+    status, fm, body = split_frontmatter(read_text(path))
     if status != "ok":
         return "unreadable", None, None
     if not all(k in fm for k in REQUIRED_KEYS):
         return "unreadable", None, None
-    try:
-        int(fm["steps_total"])
-    except (ValueError, TypeError):
+    if not STEPS_TOTAL_RE.fullmatch(fm["steps_total"]):
         return "unreadable", None, None
     return "ok", fm, body
 
@@ -223,7 +255,8 @@ def derive_status(results, presented):
         return "failed"
     if any(r == "pending" for r in results):
         return "in_progress"
-    return "passed"
+    # Skipped steps alone prove nothing: the feature is as untried as a draft
+    return "passed" if "passed" in results else "drafted"
 
 
 def status_line_text(fm):
@@ -271,7 +304,7 @@ def write_runbook(path, fm, body):
     content = serialize_frontmatter(fm) + "\n" + body2.lstrip("\n")
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
             f.write(content)
         os.replace(tmp, path)
     except Exception:
@@ -282,15 +315,41 @@ def write_runbook(path, fm, body):
 
 # ─── Locate ───
 
+def inside_project(path):
+    """True when the resolved path is the project root or below it. The root is
+    the git top level, or the current directory outside of git. Directories are
+    compared by identity, so symlinks and letter case do not matter."""
+    rc, top = run(["git", "rev-parse", "--show-toplevel"])
+    root = top.rstrip("\n") if rc == 0 and top.strip() else os.getcwd()
+    path = os.path.realpath(path)
+    while True:
+        try:
+            if os.path.samefile(path, root):
+                return True
+        except OSError:
+            pass  # does not exist yet; look at its parent
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        path = parent
+
+
 def do_locate(args):
     create = "--create" in args
     pos = [a for a in args if a != "--create"]
     if len(pos) != 1:
         sys.stderr.write("usage: locate <spec-dir> [--create]\n")
         sys.exit(2)
-    spec_dir = pos[0].rstrip("/")
+    spec_dir = pos[0].rstrip("/") or "/"
     scratch = os.path.join(spec_dir, ".walkthrough")
     runbook = os.path.join(spec_dir, "RUNBOOK.md")
+    # Everything that is written or returned below can be a symlink of its own
+    inner = [os.path.join(scratch, name) for name in (".gitignore", "RUNBOOK.md")]
+    for path in [spec_dir, scratch, runbook] + inner:
+        if not inside_project(path):
+            shown = pos[0] if path == spec_dir else path
+            sys.stderr.write("locate: {} is outside the project\n".format(shown))
+            sys.exit(1)
     detach, relocated = detach_relocation(spec_dir, runbook)
     if relocated:
         runbook = os.path.join(scratch, "RUNBOOK.md")
@@ -359,13 +418,16 @@ def do_init(args):
     except ValueError:
         sys.stderr.write("init: --steps must be an integer\n")
         sys.exit(2)
+    if not 0 <= n <= MAX_STEPS:
+        sys.stderr.write("init: --steps must be between 0 and {}\n".format(MAX_STEPS))
+        sys.exit(2)
     if not os.path.isfile(runbook):
         sys.stderr.write("init: runbook file not found: {}\n".format(runbook))
         sys.exit(1)
-    with open(runbook, encoding="utf-8") as f:
-        text = f.read()
-    _, _, body = split_frontmatter(text)
+    _, _, body = split_frontmatter(read_text(runbook))
     fm = {
+        # Nothing reads the version yet. It is there for a later change of the
+        # format: a reader can then tell old runbooks from new ones.
         "runbook_version": 1,
         "feature": feature,
         "status": "drafted",
@@ -430,6 +492,9 @@ def do_steps(args):
         n = int(n_str)
     except ValueError:
         sys.stderr.write("steps: <n> must be an integer\n")
+        sys.exit(2)
+    if not 0 <= n <= MAX_STEPS:
+        sys.stderr.write("steps: <n> must be between 0 and {}\n".format(MAX_STEPS))
         sys.exit(2)
     fm, body = _load_or_die(runbook, 2)
     results = results_of(fm)
@@ -530,9 +595,12 @@ def build_show(arg, use_git):
         steps[k] = results.count(k)
     drafted_at = fm.get("drafted_at") or None
     tested_at = fm.get("tested_at") or None
+    status = fm["status"]
+    if status == "passed" and not steps["passed"]:
+        status = "drafted"  # recorded up to 6.5.0, see derive_status()
     result = {
         "exists": True, "path": runbook, "readable": True,
-        "status": fm["status"], "mode": fm["mode"], "steps": steps,
+        "status": status, "mode": fm["mode"], "steps": steps,
         "drafted_at": drafted_at, "tested_at": tested_at,
         "current": None, "changed_since_draft": None, "changed_files": [],
         "changed_files_note": None, "not_testable": False,
@@ -617,8 +685,13 @@ def do_fingerprint(args):
     print(fp)
 
 
+def do_fingerprint_version(args):
+    print(FINGERPRINT_VERSION)
+
+
 COMMANDS = {
     "fingerprint": do_fingerprint,
+    "fingerprint-version": do_fingerprint_version,
     "locate": do_locate,
     "init": do_init,
     "step": do_step,

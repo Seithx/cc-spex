@@ -493,6 +493,181 @@ kill "$WRITER_PID" 2>/dev/null || true
 wait 2>/dev/null || true
 rm -rf "$BANNER_DIR"
 
+# --- Baseline and tampered values (spec 063 FR-002, FR-003) ---
+
+echo "Test: every valid state renders byte-identical to the baseline"
+BASE_DIR="$SCRIPT_DIR/fixtures/statusline-063"
+BASE_OUT=$(mktemp)
+bash "$BASE_DIR/generate.sh" "$STATUSLINE" > "$BASE_OUT" 2>&1 || true
+if cmp -s "$BASE_DIR/expected.txt" "$BASE_OUT"; then
+  echo "  PASS: all baseline outputs unchanged"; PASS=$((PASS + 1))
+else
+  echo "  FAIL: output differs from the baseline"; FAIL=$((FAIL + 1))
+  diff "$BASE_DIR/expected.txt" "$BASE_OUT" | head -10 || true
+fi
+rm -f "$BASE_OUT"
+
+TAMPER_DIR=$(mktemp -d); TAMPER_DIR="$(cd "$TAMPER_DIR" && pwd -P)"
+# tamper_run <state-json> [args]: sets TAMPER_OUT to stdout and stderr, without colors
+tamper_run() {
+  local state="$1"
+  shift
+  printf '%s' "$state" > "$TAMPER_DIR/state"
+  # timeout: a huge index used to draw a bar without end
+  TAMPER_OUT=$(cd "$TAMPER_DIR" && timeout 5 env -u CLAUDE_PROJECT_DIR SHIP_STATE_FILE="$TAMPER_DIR/state" \
+    bash "$STATUSLINE" "$@" </dev/null 2>&1 | sed $'s/\033\\[[0-9;]*m//g') || true
+}
+not_owned() {
+  assert_equals "$1: nothing was executed" "no" "$([ -e "$TAMPER_DIR/owned" ] && echo yes || echo no)"
+  rm -f "$TAMPER_DIR/owned"
+}
+BAD_VALUES=("a[\$(touch $TAMPER_DIR/owned)]" "08" "-1" "1+1" "99999999999999999999" "" " 3" "3 x" $'3\nx')
+WATCH_START=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+echo "Test: an invalid stage index or count hides the ship line"
+for value in "${BAD_VALUES[@]}"; do
+  shown=$(printf '%q' "$value")
+  for field in stage_index total_stages; do
+    for mode in ship legacy; do
+      state=$(jq -cn --arg f "$field" --arg v "$value" --arg m "$mode" \
+        '{stage:"plan", stage_index:3, total_stages:8, ask:"smart", status:"running"}
+         | (if $m == "ship" then .mode = "ship" else . end) | .[$f] = $v')
+      tamper_run "$state"
+      assert_equals "$mode $field=$shown: empty" "" "$TAMPER_OUT"
+      not_owned "$mode $field=$shown"
+    done
+    tamper_run "$state" --banner
+    assert_equals "banner $field=$shown: empty" "" "$TAMPER_OUT"
+    not_owned "banner $field=$shown"
+  done
+done
+tamper_run '{"mode":"ship","stage":"plan","stage_index":9,"total_stages":8}'
+assert_equals "index above the count: empty" "" "$TAMPER_OUT"
+tamper_run '{"mode":"ship","stage":"plan","stage_index":0,"total_stages":0}'
+assert_equals "count 0: empty" "" "$TAMPER_OUT"
+tamper_run '{"mode":"ship","stage":"plan","stage_index":3,"total_stages":100}'
+assert_equals "count with 3 digits: empty" "" "$TAMPER_OUT"
+tamper_run '{"mode":"ship","stage":"plan","stage_index":100,"total_stages":99}'
+assert_equals "index with 3 digits: empty" "" "$TAMPER_OUT"
+tamper_run '{"mode":"ship","stage":"plan","stage_index":3,"total_stages":99}'
+assert_contains "count with 2 digits is valid" "4/99" "$TAMPER_OUT"
+mkdir -p "$TAMPER_DIR/.claude"
+echo "echo previous line" > "$TAMPER_DIR/.claude/.spex-previous-statusline"
+tamper_run '{"mode":"ship","stage":"plan"}'
+CHAINED="$TAMPER_OUT"
+tamper_run '{"mode":"ship","stage":"plan","stage_index":"08","total_stages":8}'
+assert_equals "an earlier status line behaves as for a missing index" "$CHAINED" "$TAMPER_OUT"
+rm -r "$TAMPER_DIR/.claude"
+tamper_run '{"mode":"ship","stage":"plan"}'
+assert_equals "missing index: empty" "" "$TAMPER_OUT"
+tamper_run '{"mode":"ship","stage":"plan","stage_index":3}'
+assert_contains "missing count keeps the default of 8" "4/8" "$TAMPER_OUT"
+
+echo "Test: an invalid watch timeout hides only the timeout warning"
+for value in "${BAD_VALUES[@]}"; do
+  shown=$(printf '%q' "$value")
+  # A PR that started long ago would show the warning with any valid timeout.
+  state=$(jq -cn --arg v "$value" \
+    '{mode:"watch", pr_number:42, last_ci_status:"passing", watch_started_at:"2026-01-01T00:00:00Z",
+      watch_timeout_minutes:$v, triage_count:2, ci_fix_attempts:1}')
+  tamper_run "$state"
+  assert_contains "timeout=$shown: line shown" "PR #42" "$TAMPER_OUT"
+  assert_contains "timeout=$shown: counts shown" "F:1 | T:2" "$TAMPER_OUT"
+  assert_not_contains "timeout=$shown: no warning" "⏰" "$TAMPER_OUT"
+  assert_not_contains "timeout=$shown: no error text" "$STATUSLINE" "$TAMPER_OUT"
+  not_owned "timeout=$shown"
+done
+tamper_run '{"mode":"watch","pr_number":1234,"watch_started_at":"2026-01-01T00:00:00Z","watch_timeout_minutes":120}'
+assert_contains "timeout 120 and PR 1234 are valid" "PR #1234" "$TAMPER_OUT"
+assert_contains "timeout 120 is used" "⏰" "$TAMPER_OUT"
+tamper_run "{\"mode\":\"watch\",\"pr_number\":42,\"watch_started_at\":\"$WATCH_START\"}"
+assert_not_contains "missing timeout keeps the default of 30" "⏰" "$TAMPER_OUT"
+tamper_run '{"mode":"watch","pr_number":42,"watch_started_at":"2026-01-01T00:00:00Z"}'
+assert_contains "missing timeout still warns after 30 minutes" "⏰" "$TAMPER_OUT"
+rm -rf "$TAMPER_DIR"
+
+# --- Walkthrough segment without Python (spec 063 FR-014) ---
+
+RB_DIR=$(mktemp -d); RB_DIR="$(cd "$RB_DIR" && pwd -P)"
+mkdir -p "$RB_DIR/.specify" "$RB_DIR/specs/001-x/.walkthrough" "$RB_DIR/bin"
+touch "$RB_DIR/specs/001-x/spec.md"
+for name in python3 python py; do
+  printf '#!/bin/sh\necho "%s $*" >> "%s/python-calls"\nexit 1\n' "$name" "$RB_DIR" > "$RB_DIR/bin/$name"
+  chmod +x "$RB_DIR/bin/$name"
+done
+rb_write() { # <file> <status> <steps_total> <step_results>
+  printf -- '---\nstatus: %s\nmode: light\nsteps_total: %s\nstep_results: %s\n---\n\nbody\n' "$2" "$3" "$4" > "$1"
+}
+# rb_run <state-json>: sets RB_OUT to stdout and stderr, without colors
+rb_run() {
+  printf '%s' "$1" > "$RB_DIR/.specify/.spex-state"
+  RB_OUT=$(cd "$RB_DIR" && PATH="$RB_DIR/bin:$PATH" timeout 10 env -u CLAUDE_PROJECT_DIR \
+    SHIP_STATE_FILE="$RB_DIR/.specify/.spex-state" bash "$STATUSLINE" </dev/null 2>&1 \
+    | sed $'s/\033\\[[0-9;]*m//g') || true
+}
+FLOW_STATE='{"mode":"flow","spec_dir":"specs/001-x"}'
+FLOW_LINE="🧬 spex spec ✓ plan ○ tasks ○ impl ○ | C ○ S ○ P ○ R ○"
+RB_FILE="$RB_DIR/specs/001-x/RUNBOOK.md"
+
+echo "Test: no Python process in any mode"
+rb_write "$RB_FILE" in_progress 3 passed,pending,pending
+rb_run "$FLOW_STATE"
+assert_equals "flow with a runbook" "$FLOW_LINE WT 1/3" "$RB_OUT"
+rb_run '{"mode":"ship","stage":"plan","stage_index":3,"total_stages":8}'
+assert_contains "ship" "4/8" "$RB_OUT"
+rb_run "{\"mode\":\"watch\",\"pr_number\":42,\"watch_started_at\":\"$WATCH_START\"}"
+assert_contains "watch" "PR #42" "$RB_OUT"
+assert_equals "Python was never started" "" "$(cat "$RB_DIR/python-calls" 2>/dev/null)"
+
+echo "Test: runbooks with many steps and in the scratch folder"
+rb_write "$RB_FILE" in_progress 100 "$(awk 'BEGIN { for (i = 1; i <= 100; i++) printf "%s%s", (i > 1 ? "," : ""), (i <= 60 ? "passed" : "pending") }')"
+rb_run "$FLOW_STATE"
+assert_equals "100 steps" "$FLOW_LINE WT 60/100" "$RB_OUT"
+rm "$RB_FILE"
+rb_write "$RB_DIR/specs/001-x/.walkthrough/RUNBOOK.md" passed 2 passed,skipped
+rb_run "$FLOW_STATE"
+assert_equals "runbook in .walkthrough" "$FLOW_LINE WT ✓ 2/2" "$RB_OUT"
+rb_write "$RB_FILE" drafted 5 pending,pending,pending,pending,pending
+rb_run "$FLOW_STATE"
+assert_equals "RUNBOOK.md comes first" "$FLOW_LINE WT ◌ 0/5" "$RB_OUT"
+
+echo "Test: skipped steps alone are not a pass"
+rb_write "$RB_FILE" drafted 2 skipped,skipped
+rb_run "$FLOW_STATE"
+assert_equals "every step skipped" "$FLOW_LINE WT ◌ 0/2" "$RB_OUT"
+rb_write "$RB_FILE" passed 2 skipped,skipped # as an earlier version recorded it
+rb_run "$FLOW_STATE"
+assert_equals "every step skipped, recorded as passed" "$FLOW_LINE WT ◌ 0/2" "$RB_OUT"
+
+echo "Test: a tampered runbook hides only the walkthrough segment"
+EVIL="a[\$(touch $RB_DIR/owned)]"
+rb_hidden() { # <description> <steps_total> <step_results>
+  rb_write "$RB_FILE" in_progress "$2" "$3"
+  rb_run "$FLOW_STATE"
+  assert_equals "$1: segment hidden" "$FLOW_LINE" "$RB_OUT"
+  assert_equals "$1: nothing was executed" "no" "$([ -e "$RB_DIR/owned" ] && echo yes || echo no)"
+  rm -f "$RB_DIR/owned"
+}
+rb_hidden "steps_total is an expression" "$EVIL" pending
+rb_hidden "steps_total is oversized" 99999999999999999999 pending
+rb_hidden "steps_total with a leading zero" 08 pending
+rb_hidden "more open steps than steps" 1 pending,pending
+rb_write "$RB_FILE" in_progress 3 "passed,$EVIL,pending"
+rb_run "$FLOW_STATE"
+assert_equals "step_results holds an expression: only counted" "$FLOW_LINE WT 2/3" "$RB_OUT"
+assert_equals "step_results holds an expression: nothing was executed" "no" "$([ -e "$RB_DIR/owned" ] && echo yes || echo no)"
+rb_write "$RB_FILE" "$EVIL" 3 pending
+rb_run "$FLOW_STATE"
+assert_equals "status is an expression: segment hidden" "$FLOW_LINE" "$RB_OUT"
+assert_equals "status is an expression: nothing was executed" "no" "$([ -e "$RB_DIR/owned" ] && echo yes || echo no)"
+if [ "$(id -u)" != "0" ]; then
+  rb_write "$RB_FILE" drafted 3 pending
+  chmod 000 "$RB_FILE"
+  rb_run "$FLOW_STATE"
+  assert_equals "unreadable runbook: segment hidden, no error text" "$FLOW_LINE" "$RB_OUT"
+fi
+rm -rf "$RB_DIR"
+
 echo ""
 echo "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

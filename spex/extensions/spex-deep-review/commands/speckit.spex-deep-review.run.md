@@ -5,6 +5,16 @@ description: Multi-perspective code review with autonomous fix loop - dispatches
 
 # Deep Review: Multi-Perspective Code Review
 
+## Nested Run Guard (first step)
+
+Run this before anything else, also before any flow state update:
+
+```bash
+FLOW_STATE=".specify/extensions/spex-deep-review/scripts/spex-flow-state.sh"; [ -x "$FLOW_STATE" ] && "$FLOW_STATE" nested-implement active
+```
+
+If it prints a line that starts with `Review skipped:`, print that line and **stop**. `/speckit-spex-evolve` is running an implementation inside a code review, and that outer review continues afterwards. Do not review, do not update the flow state, and do not mark any gate as passed. Without output, continue below.
+
 ## Overview
 
 This command orchestrates a multi-perspective code review using six specialized review agents. Each agent analyzes code from a distinct angle (correctness, architecture, security, production readiness, test quality, goal alignment). Findings are merged, deduplicated, and classified by severity. Critical and Important findings trigger an autonomous fix loop (up to 3 rounds). Results are documented in `review-findings.md`.
@@ -95,7 +105,7 @@ The deep review config (`deep-review-config.yml`) supports these test-related ke
 | `test_command` | string | `""` (empty) | Override auto-detected test command. When set, skips auto-detection. Example: `"make integration-test"` |
 | `test_timeout_seconds` | integer | `300` | Maximum seconds for test suite execution before timeout. Timeout is treated as a test failure. |
 
-When `test_command` is empty, the fix loop auto-detects the test command from the project structure (see Step 2).
+When `test_command` is empty, the fix loop auto-detects the test command from the project structure (see Step 2). A project whose full suite is slow can offer a subset as the `Makefile` target `test-fast`; it is preferred to `test`.
 
 ### Review Hints
 
@@ -210,7 +220,8 @@ fi
 TEST_CMD=$(yq -r '.test_command // ""' "$DEEP_REVIEW_CONFIG" 2>/dev/null || true)
 TEST_TIMEOUT=$(yq -r '.test_timeout_seconds // 300' "$DEEP_REVIEW_CONFIG" 2>/dev/null || printf '300\n')
 
-# 2. Makefile with test target
+# 2. Makefile with a fast test target (a subset for frequent runs) or a test target
+[ -z "$TEST_CMD" ] && grep -q '^test-fast:' Makefile 2>/dev/null && TEST_CMD="make test-fast"
 [ -z "$TEST_CMD" ] && grep -q '^test:' Makefile 2>/dev/null && TEST_CMD="make test"
 
 # 3. Go module
@@ -928,7 +939,7 @@ If no checkpoint data exists in the state file (regular flow, checkpoints disabl
 **MANDATORY: Update flow state.** This MUST run after deep review completes (regardless of gate outcome). Deep review completing means the code review phase is done, even if findings remain. Use the flow state script:
 
 ```bash
-FLOW_STATE=".specify/extensions/spex-deep-review/scripts/spex-flow-state.sh" && [ -x "$FLOW_STATE" ] && "$FLOW_STATE" gate review-code && "$FLOW_STATE" implemented
+FLOW_STATE=".specify/extensions/spex-deep-review/scripts/spex-flow-state.sh" && [ -x "$FLOW_STATE" ] && { "$FLOW_STATE" gate review-code || true; "$FLOW_STATE" implemented; }
 ```
 
 This ensures the status line shows `R ✓` after deep review finishes, since review-code delegates to deep review and its own final state update may not execute.

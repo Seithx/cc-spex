@@ -206,6 +206,83 @@ assert_contains "fail before progress" '"$SHIP_STATE" fail' "$OC_SEC"
 assert_not_contains "no update_plan" "update_plan" "$OC_SHIP"
 assert_not_contains "no raw marker" "{harness:ship-progress}" "$OC_SHIP"
 
+# OpenCode has no skill directories: spec-kit writes the commands as flat files
+# next to the user's own ones.
+echo "Test: OpenCode generated command adaptation"
+FLAT="$TMP/opencode-commands"
+mkdir -p "$FLAT"
+cp "$EXTENSIONS/$SHIP_REL" "$FLAT/speckit.spex.ship.md"
+printf '%s' 'About {harness:spawn-worker}, without a trailing newline' > "$FLAT/mine.md"
+cp "$FLAT/mine.md" "$TMP/mine-original"
+"$ADAPT" opencode "$FLAT" "$ADAPTERS" >/dev/null 2>&1
+assert_contains "generated command has the OpenCode section" "### Progress Reporting (OpenCode)" "$FLAT/speckit.spex.ship.md"
+assert_not_contains "generated command has no raw markers" '{harness:' "$FLAT/speckit.spex.ship.md"
+if cmp -s "$TMP/mine-original" "$FLAT/mine.md"; then pass "the user's command is left untouched"; else fail "the user's command was changed"; fi
+
+# Without a text the marker becomes a note that the feature is not supported.
+# That is meant for one case only: Codex does not review its own work.
+echo "Test: every marker of the commands has a text for every harness"
+grep -rhoE '\{harness:[a-z][a-z0-9-]*\}' "$EXTENSIONS"/*/commands | sed 's/{harness://;s/}//' | sort -u > "$TMP/used-keys"
+for name in claude codex opencode; do
+  jq -r '.tokens | keys[]' "$ADAPTERS/$name/command-map.json" | sort -u > "$TMP/known-keys"
+  missing=$(comm -23 "$TMP/used-keys" "$TMP/known-keys" | tr '\n' ' ')
+  [ "$name" != codex ] || missing="${missing%codex-review-tool }"
+  if [ -z "$missing" ]; then pass "$name"; else fail "$name has no text for: $missing"; fi
+done
+
+# --- (e) The expanded sections stay byte-identical (spec 063 FR-024) ---
+# The fixtures hold the sections as they were before the common text moved to
+# shared-fragments.json. After a wanted change of the text, record them again:
+#   section <adapted ship command> "### Progress Reporting (Codex)" > codex.md
+echo "Test: the expanded progress sections equal the recorded ones"
+for name in codex opencode; do
+  sec="$CODEX_SEC"
+  [ "$name" = codex ] || sec="$OC_SEC"
+  if cmp -s "$SCRIPT_DIR/fixtures/ship-progress/$name.md" "$sec"; then
+    pass "$name section unchanged"
+  else
+    fail "$name section differs"
+    diff "$SCRIPT_DIR/fixtures/ship-progress/$name.md" "$sec" | head -10 || true
+  fi
+done
+
+# --- (f) Shared fragments ---
+echo "Test: shared fragments"
+FIX3="$TMP/fixture3"
+FIX3_ADAPTERS="$TMP/adapters3"
+mkdir -p "$FIX3/demo/commands" "$FIX3_ADAPTERS/demo" "$FIX3_ADAPTERS/other"
+printf 'A {harness:x} B\n' > "$TMP/shared-source.md"
+printf '{"harness":"demo","tokens":{"x":"[demo {shared:one} and {shared:two}]"}}\n' > "$FIX3_ADAPTERS/demo/command-map.json"
+printf '{"harness":"other","tokens":{"x":"[other {shared:one}]"}}\n' > "$FIX3_ADAPTERS/other/command-map.json"
+shared_run() { # <harness>: adapts a fresh copy, sets RC and ERR
+  cp "$TMP/shared-source.md" "$FIX3/demo/commands/cmd.md"
+  RC=0
+  ERR=$("$ADAPT" "$1" "$FIX3" "$FIX3_ADAPTERS" 2>&1 >/dev/null) || RC=$?
+}
+expect_text() { # <description> <expected>
+  if [ "$(cat "$FIX3/demo/commands/cmd.md")" = "$2" ]; then pass "$1"; else fail "$1 (got '$(cat "$FIX3/demo/commands/cmd.md")')"; fi
+}
+printf '%s\n' '{"fragments":{"one":"1 \\ & {shared:two}","two":"line\nline"}}' > "$FIX3_ADAPTERS/shared-fragments.json"
+shared_run demo
+expect_text "expands, keeps special characters, does not nest" "$(printf 'A [demo 1 \\ & {shared:two} and line\nline] B')"
+printf '%s\n' '{"fragments":{"one":"new","two":"2"}}' > "$FIX3_ADAPTERS/shared-fragments.json"
+shared_run demo
+expect_text "one edit changes the first harness" "A [demo new and 2] B"
+shared_run other
+expect_text "and the second harness" "A [other new] B"
+printf '%s\n' '{"fragments":{"one":"new"}}' > "$FIX3_ADAPTERS/shared-fragments.json"
+shared_run demo
+if [ "$RC" -ne 0 ]; then pass "an unknown fragment is an error"; else fail "an unknown fragment is an error"; fi
+case "$ERR" in *"Unknown shared fragment"*two*) pass "the error names it" ;; *) fail "the error names it (got '$ERR')" ;; esac
+expect_text "and nothing is changed" "A {harness:x} B"
+printf 'not json' > "$FIX3_ADAPTERS/shared-fragments.json"
+shared_run demo
+if [ "$RC" -ne 0 ]; then pass "a damaged file is an error"; else fail "a damaged file is an error"; fi
+rm "$FIX3_ADAPTERS/shared-fragments.json"
+printf '{"harness":"demo","tokens":{"x":"plain"}}\n' > "$FIX3_ADAPTERS/demo/command-map.json"
+shared_run demo
+expect_text "adapters without the file still work" "A plain B"
+
 echo ""
 echo "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

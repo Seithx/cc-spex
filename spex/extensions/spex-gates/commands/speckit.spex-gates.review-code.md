@@ -4,6 +4,16 @@ description: "Review code against spec compliance with deviation tracking and ev
 
 # Code Review Against Specification
 
+## Nested Run Guard (first step)
+
+Run this before anything else, also before any flow state update:
+
+```bash
+FLOW_STATE=".specify/extensions/spex-gates/scripts/spex-flow-state.sh"; [ -x "$FLOW_STATE" ] && "$FLOW_STATE" nested-implement active
+```
+
+If it prints a line that starts with `Review skipped:`, print that line and **stop**. `/speckit-spex-evolve` is running an implementation inside a code review, and that outer review continues afterwards. Do not review, do not update the flow state, and do not mark any gate as passed. Without output, continue below.
+
 ## Ship Pipeline Guard
 
 If `.specify/.spex-state` exists and its `status` is `running`, this command is part of an autonomous pipeline. Check the `ask` field:
@@ -518,7 +528,7 @@ This is not just code quality review; it's **spec validation**.
 **MANDATORY: Update flow state.** This MUST run on every exit path. Use the flow state script:
 
 ```bash
-FLOW_STATE=".specify/extensions/spex-gates/scripts/spex-flow-state.sh" && [ -x "$FLOW_STATE" ] && "$FLOW_STATE" gate review-code && "$FLOW_STATE" implemented
+FLOW_STATE=".specify/extensions/spex-gates/scripts/spex-flow-state.sh" && [ -x "$FLOW_STATE" ] && { "$FLOW_STATE" gate review-code || true; "$FLOW_STATE" implemented; }
 ```
 
 This updates the status line to show both `impl ✓` and `R ✓`. If code review passed, implementation is by definition complete.
