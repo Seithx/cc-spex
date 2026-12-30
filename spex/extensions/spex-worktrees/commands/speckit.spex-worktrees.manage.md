@@ -446,7 +446,7 @@ It changes nothing and does not fetch: it reads what the last fetch recorded. Th
 <STALE|DIRTY>  <path>  <branch or (detached)>  <reasons>  <origin>  <ahead>
 ```
 
-- `reasons`: `merged` (branch tip is reachable from the default branch), `upstream-gone` (the remote branch was deleted after the last fetch, often a squash merge, which `merged` cannot see), `detached-merged` (detached `HEAD` reachable from the default branch). A branch can have both of the first two.
+- `reasons`: `merged` (branch tip is reachable from the default branch), `upstream-gone` (the local upstream tracking ref is missing, usually after a fetch with pruning), `detached-merged` (detached `HEAD` at an older commit reachable from the default branch). A branch can have both of the first two. A worktree detached at the current default tip is kept.
 - `origin`: `spex` when the worktree carries Spex's finalization marker. `other` means Spex creation could not be verified, regardless of the branch name.
 - `ahead`: commits on the branch that are not in the default branch. For `upstream-gone` this can be above zero, because a squash merge leaves the original commits behind.
 
@@ -473,19 +473,7 @@ cd "$MAIN_WORKTREE" || exit 1
 git worktree remove '<path>'
 ```
 
-Never add `--force` for a worktree whose `origin` is `other`. If git refuses, show its message and stop for that worktree.
-
-Git can refuse plain removal when `prepare` copied untracked configuration into a worktree. After a refusal for that reason, run `"$WORKTREE_SCRIPT" stale` again from the main checkout. Retry only if the same worktree still has a `STALE` record with `origin` `spex`. Run the guard and retry together so the worktree's own Git directory must still contain both Spex's finalization marker and its record of copied files:
-
-```bash
-WT='<path>'
-if ! WT_GIT_DIR=$(git -C "$WT" rev-parse --absolute-git-dir) ||
-   [ ! -f "$WT_GIT_DIR/spex-finalized" ] || [ ! -f "$WT_GIT_DIR/spex-prepared-files" ]; then
-  echo "Cannot verify Spex creation and copied files for $WT; worktree kept." >&2
-  exit 1
-fi
-git worktree remove --force "$WT"
-```
+If Git refuses, show its message and keep the worktree and branch. Never retry a stale worktree with `--force`: a stale report cannot prevent another session from writing files before removal. Copied configuration can also cause Git to refuse. Ask the user to inspect and move aside any files they want to keep before retrying plain removal. Git can remove ignored files, so confirm the worktree is idle and check for ignored files the user wants to keep before running the command.
 
 ### Step 3: Delete the branch
 

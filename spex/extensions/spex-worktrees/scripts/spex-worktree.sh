@@ -403,30 +403,36 @@ file_mtime() {
 }
 
 # untracked_manifest <path> [visible]: "<blob-hash>\t<path>" for every untracked
-# file except symlinks and the moved state, sorted. Ignored files are included
+# file or symlink except the moved state, sorted. Ignored files are included
 # unless the second argument is "visible", which lists only non-ignored files
 # (so the dirty check never reads large ignored trees such as node_modules).
-untracked_manifest() {
-  local wt="$1" scope="${2:-all}" list hashes opts=()
+untracked_manifest() (
+  local wt="$1" scope="${2:-all}" f hash opts=()
   if [ "$scope" = "visible" ]; then
     opts=(--exclude-standard)
   fi
-  list=$(cd "$wt" && git ls-files --others ${opts[@]+"${opts[@]}"} 2>/dev/null | while IFS= read -r f; do
+  cd "$wt" || exit 1
+  git ls-files --others -z ${opts[@]+"${opts[@]}"} | while IFS= read -r -d '' f; do
     [ "$f" = "$STATE_REL" ] && continue
-    [ -L "$f" ] && continue
-    printf '%s\n' "$f"
-  done) || return 1
-  [ -n "$list" ] || return 0
-  hashes=$(cd "$wt" && printf '%s\n' "$list" | git hash-object --stdin-paths) || return 1
-  paste <(printf '%s\n' "$hashes") <(printf '%s\n' "$list") | LC_ALL=C sort
-}
+    case "$f" in *$'\t'*|*$'\n'*) exit 1 ;; esac
+    if [ -L "$f" ]; then
+      hash=$(readlink "./$f" | git hash-object --stdin) || exit 1
+      hash="link:$hash"
+    else
+      [ -f "$f" ] || exit 1
+      hash=$(git hash-object "./$f") || exit 1
+    fi
+    printf '%s\t%s\n' "$hash" "$f"
+  done | LC_ALL=C sort
+)
 
 # write_prepared_manifest <path>: record what prepare copied into the
 # worktree, so finalize can tell later whether anything else was added.
 write_prepared_manifest() {
-  local gd
+  local gd entries
   gd=$(worktree_git_dir "$1") || return 1
-  untracked_manifest "$1" > "$gd/$MARKER_MANIFEST"
+  entries=$(untracked_manifest "$1") || return 1
+  printf '%s' "${entries:+$entries$'\n'}" > "$gd/$MARKER_MANIFEST"
 }
 
 # True when the worktree at <path> was created by prepare (finalized or not).
@@ -478,32 +484,38 @@ commit_is_ancestor() {
   git merge-base --is-ancestor "$1" "$2" 2>/dev/null
 }
 
-# True when a local branch has had commits since it was created: its reflog
-# holds more than the creation entry. A branch that never moved and sits at
+# True when a local branch's reflog records distinct commit IDs.
+# A branch that never moved and sits at
 # the default branch's tip is a new, empty branch, not a merged one. Without
 # a reflog this says no, so such a branch is never reported.
 branch_has_moved() {
-  local entries
-  entries=$(git reflog show --format=%H "refs/heads/$1" -- 2>/dev/null | wc -l | tr -d ' ')
-  [ "${entries:-0}" -ge 2 ]
+  local commits
+  commits=$(git reflog show --format=%H "refs/heads/$1" -- 2>/dev/null) || return 1
+  printf '%s\n' "$commits" | awk 'NR == 1 { first = $0 } $0 != first { moved = 1 } END { exit !moved }'
 }
 
 # True when the worktree at <path> holds work that removal would lose:
 # tracked changes, or untracked files that are not ignored. Files that
 # prepare copied in (recorded in the manifest) do not count. Ignored files
-# are not counted either, the same rule `git worktree remove` applies.
+# are not counted, except untracked specs that Git can silently remove.
 # Fails closed: an unreadable worktree counts as dirty.
 worktree_is_dirty() {
-  local wt="$1" gd manifest tracked current extras
+  local wt="$1" gd manifest tracked specs current extras rc
   tracked=$(git -C "$wt" status --porcelain --untracked-files=no 2>/dev/null) || return 0
   [ -z "$tracked" ] || return 0
+  specs=$(git -C "$wt" ls-files --others -- specs/) || return 0
+  [ -z "$specs" ] || return 0
   current=$(untracked_manifest "$wt" visible) || return 0
-  [ -n "$current" ] || return 1
-  extras="$current"
   gd=$(worktree_git_dir "$wt") || return 0
   manifest="$gd/$MARKER_MANIFEST"
-  if [ -f "$manifest" ]; then
-    extras=$(printf '%s\n' "$current" | grep -vxF -f "$manifest" || true)
+  if [ -e "$manifest" ] || [ -L "$manifest" ]; then
+    [ -f "$manifest" ] && [ ! -L "$manifest" ] && [ -r "$manifest" ] || return 0
+    [ -n "$current" ] || return 1
+    rc=0
+    extras=$(printf '%s\n' "$current" | grep -vxF -f "$manifest") || rc=$?
+    [ "$rc" -lt 2 ] || return 0
+  else
+    extras="$current"
   fi
   [ -n "$extras" ]
 }
@@ -516,7 +528,7 @@ worktree_is_dirty() {
 #   merged          the branch tip is reachable from the default branch
 #   upstream-gone   the branch had an upstream and the last fetch recorded it
 #                   as deleted (the usual trace of a squash merge)
-#   detached-merged detached HEAD, reachable from the default branch
+#   detached-merged detached HEAD at an older commit on the default branch
 # origin is `spex` when the worktree has a Spex finalization marker, and
 # `other` when its creation by Spex cannot be verified.
 # ahead is the number of commits that are on no part of the default branch.
@@ -529,6 +541,7 @@ stale_entry() {
   [ "$real" != "$me" ] || return 0
   gd=$(worktree_git_dir "$real") || return 0
   [ ! -f "$gd/$MARKER_PREPARED" ] || return 0
+  [ ! -e "$gd/spex-finish-pending" ] && [ ! -e "$gd/spex-finish-retry.json" ] || return 0
   [ -n "$head" ] || return 0
 
   if [ -n "$branch" ]; then

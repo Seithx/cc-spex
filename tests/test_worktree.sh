@@ -1317,6 +1317,7 @@ git -C "$REPO" worktree add -q --detach "$WTS/det-merged" "$INITIAL"
 # A branch just created at main's tip has nothing of its own yet: it looks
 # the same as a fast-forward merged one, so it is not reported.
 git -C "$REPO" worktree add -q -b 007-fresh "$WTS/007-fresh" main
+git -C "$WTS/007-fresh" branch -m 007-renamed
 echo "scratch" > "$WTS/005-dirty/scratch.txt"
 git -C "$REPO" worktree lock "$WTS/006-locked"
 BRANCHES_BEFORE=$(branch_count)
@@ -1333,7 +1334,7 @@ assert_eq "merged but dirty is reported as dirty" "DIRTY${TAB}005-dirty${TAB}mer
 assert_eq "current worktree is listed when run from main" "STALE${TAB}008-current${TAB}merged${TAB}other" "$(stale_summary "$WTS/008-current")"
 assert_eq "unmerged branch not reported" "" "$(stale_record "$WTS/wip")"
 assert_eq "detached HEAD with its own commit not reported" "" "$(stale_record "$WTS/det-unique")"
-assert_eq "new empty branch not reported" "" "$(stale_record "$WTS/007-fresh")"
+assert_eq "renamed empty branch not reported" "" "$(stale_record "$WTS/007-fresh")"
 assert_eq "locked worktree not reported" "" "$(stale_record "$WTS/006-locked")"
 assert_eq "main checkout not reported" "" "$(stale_record "$REPO")"
 assert_eq "ahead count of the upstream-gone branch" "1" "$(stale_record "$WTS/gone" | cut -f6)"
@@ -1395,13 +1396,8 @@ CLEANUP_SECTION=$(sed -n '/^## Action: Cleanup/,/^## Worktree Context for Downst
 assert_contains "cleanup calls the stale subcommand" '"$WORKTREE_SCRIPT" stale' "$CLEANUP_SECTION"
 assert_not_contains "cleanup has no branch --merged command" 'git branch --merged "' "$CLEANUP_SECTION"
 assert_not_contains "cleanup has no NNN- branch filter" "[0-9]{3}-" "$CLEANUP_SECTION"
-# Execute the retry block as shipped, replacing only its path placeholder.
-FORCE_RETRY=$(printf '%s\n' "$CLEANUP_SECTION" | awk '
-  /^WT=/ { print "WT=$1"; inblock=1; next }
-  inblock && /^```/ { exit }
-  inblock { print }
-')
-assert_contains "guarded retry block found" 'git worktree remove --force "$WT"' "$FORCE_RETRY"
+STALE_CLEANUP=$(printf '%s\n' "$CLEANUP_SECTION" | sed '/^### Step 4:/,$d')
+assert_not_contains "stale cleanup never forces worktree removal" 'git worktree remove --force' "$STALE_CLEANUP"
 
 echo "Test: stale never fetches or touches the network"
 assert_eq "script has no fetch, pull or remote update" "0" "$(grep -cE 'git (-C [^ ]+ )?(fetch|pull|remote update)' "$WT_SCRIPT" || true)"
@@ -1433,35 +1429,30 @@ echo "notes" > "$FINAL/notes.txt"
 run_wt "$REPO" stale
 assert_eq "a new untracked file makes it dirty" "DIRTY${TAB}057-x${TAB}merged${TAB}spex" "$(stale_summary "$FINAL")"
 
-echo "Test: a manually created NNN worktree cannot take the force-removal retry"
-WTS="$TMPROOT/manual"
-mkdir -p "$WTS"
-add_stale_wt 058-manual 058-manual
-git -C "$REPO" merge -q --no-ff -m "merge manual worktree" 058-manual
-MANUAL="$WTS/058-manual"
-run_wt "$REPO" stale
-assert_eq "clean manual worktree is listed without Spex provenance" "STALE${TAB}058-manual${TAB}merged${TAB}other" "$(stale_summary "$MANUAL")"
-RETRY_RC=0
-RETRY_OUT=$(cd "$REPO" && bash -c "$FORCE_RETRY" cleanup "$MANUAL" 2>&1) || RETRY_RC=$?
-assert_ne "retry refuses the unmarked worktree" "0" "$RETRY_RC"
-assert_contains "retry explains the refusal" "Cannot verify Spex creation" "$RETRY_OUT"
-assert_file "manual worktree still exists" "$MANUAL/058-manual.txt"
-
-echo "Test: finalized Spex worktree can retry with the copied-file record"
+echo "Test: a new symlink in a finalized worktree is reported as dirty"
 rm "$FINAL/notes.txt"
-run_wt "$REPO" stale
-assert_eq "fresh report verifies the Spex worktree is stale" "STALE${TAB}057-x${TAB}merged${TAB}spex" "$(stale_summary "$FINAL")"
+if ln -s missing-target "$FINAL/new-link" 2>/dev/null && [ -L "$FINAL/new-link" ]; then
+  run_wt "$REPO" stale
+  assert_eq "new symlink is dirty" "DIRTY${TAB}057-x${TAB}merged${TAB}spex" "$(stale_summary "$FINAL")"
+  rm "$FINAL/new-link"
+fi
+
+echo "Test: an invalid manifest is treated as dirty"
 FINAL_GIT_DIR=$(git -C "$FINAL" rev-parse --absolute-git-dir)
+printf 'specs/local/\n' >> "$REPO/.git/info/exclude"
+mkdir -p "$FINAL/specs/local"
+printf 'unpreserved spec\n' > "$FINAL/specs/local/spec.md"
+run_wt "$REPO" stale
+assert_eq "ignored spec is dirty" "DIRTY${TAB}057-x${TAB}merged${TAB}spex" "$(stale_summary "$FINAL")"
+rm "$FINAL/specs/local/spec.md"
+touch "$FINAL_GIT_DIR/spex-finish-pending"
+run_wt "$REPO" stale
+assert_eq "pending preservation is excluded" "" "$(stale_record "$FINAL")"
+rm "$FINAL_GIT_DIR/spex-finish-pending"
 mv "$FINAL_GIT_DIR/spex-prepared-files" "$TMPROOT/copied-files"
-RETRY_RC=0
-(cd "$REPO" && bash -c "$FORCE_RETRY" cleanup "$FINAL") >/dev/null 2>&1 || RETRY_RC=$?
-assert_ne "retry refuses a marked worktree without its copied-file record" "0" "$RETRY_RC"
-assert_file "finalized worktree still exists without the record" "$FINAL"
-mv "$TMPROOT/copied-files" "$FINAL_GIT_DIR/spex-prepared-files"
-RETRY_RC=0
-(cd "$REPO" && bash -c "$FORCE_RETRY" cleanup "$FINAL") || RETRY_RC=$?
-assert_eq "retry succeeds with proof and the copied-file record" "0" "$RETRY_RC"
-assert_eq "verified worktree removed" "no" "$([ -e "$FINAL" ] && echo yes || echo no)"
+mkdir "$FINAL_GIT_DIR/spex-prepared-files"
+run_wt "$REPO" stale
+assert_eq "invalid manifest keeps the worktree dirty" "DIRTY${TAB}057-x${TAB}merged${TAB}spex" "$(stale_summary "$FINAL")"
 
 # ===========================================================================
 # Test cases: repair
